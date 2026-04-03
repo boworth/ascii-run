@@ -52,6 +52,7 @@ const (
 	EntryStandard EntryType = iota
 	EntryASCII              // pre-formatted display block
 	EntryDump               // backend-only trace data
+	EntryProfile            // aggregated profiler stats
 )
 
 // LogLine represents a single log entry, either raw (captured from stdout/stderr)

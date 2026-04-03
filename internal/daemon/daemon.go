@@ -79,7 +79,7 @@ type LogEvent struct {
 	SourceFile string            `json:"source_file,omitempty"`
 	SourceLine int               `json:"source_line,omitempty"`
 	SourceFunc string            `json:"source_func,omitempty"`
-	EntryType  string            `json:"entry_type,omitempty"` // standard, ascii, dump
+	EntryType  string            `json:"entry_type,omitempty"` // standard, ascii, dump, profile
 	Structured bool              `json:"structured,omitempty"`
 }
 
@@ -173,6 +173,8 @@ func (d *Daemon) RouteLog(pid int, processName string, entry *pb.LogEntry) {
 		entryType = process.EntryASCII
 	case pb.EntryType_DUMP:
 		entryType = process.EntryDump
+	case pb.EntryType_PROFILE:
+		entryType = process.EntryProfile
 	}
 
 	fields := make(map[string]string, len(entry.Fields))
@@ -695,6 +697,8 @@ func logLineToEvent(line process.LogLine) LogEvent {
 		ev.EntryType = "ascii"
 	case process.EntryDump:
 		ev.EntryType = "dump"
+	case process.EntryProfile:
+		ev.EntryType = "profile"
 	default:
 		ev.EntryType = "standard"
 	}

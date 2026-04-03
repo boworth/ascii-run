@@ -645,8 +645,8 @@ function startStreamMode() {
         try {
           const ev = JSON.parse(line)
 
-          // hide backend-only dump events by default
-          if (ev.entry_type === 'dump') {
+          // hide backend-only events by default
+          if (ev.entry_type === 'dump' || ev.entry_type === 'profile') {
             continue
           }
 

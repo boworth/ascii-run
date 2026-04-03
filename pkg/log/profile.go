@@ -57,12 +57,12 @@ func (p *profilerState) record(name string, wallNs int64, hasMem bool, allocByte
 	p.mu.Lock()
 	s := p.funcs[name]
 	if s == nil {
-		s = &profileStats{minNs: wallNs}
+		s = &profileStats{}
 		p.funcs[name] = s
 	}
 	s.count++
 	s.totalNs += wallNs
-	if wallNs < s.minNs {
+	if s.count == 1 || wallNs < s.minNs {
 		s.minNs = wallNs
 	}
 	if wallNs > s.maxNs {

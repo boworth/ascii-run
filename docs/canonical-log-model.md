@@ -31,7 +31,7 @@ Each ingested structured log event is normalized to:
 - `event_time` (TIMESTAMP): from protobuf `time`; fallback to daemon receive time.
 - `ingested_at` (TIMESTAMP): daemon receive time.
 - `level` (TEXT): one of `debug|info|warn|error` (lowercase).
-- `entry_type` (TEXT): `standard|ascii|dump`.
+- `entry_type` (TEXT): `standard|ascii|dump|profile`.
 - `component` (TEXT): logger component name.
 - `message` (TEXT): entry message text.
 - `source_file` (TEXT): source file (as sent by logger).
@@ -45,7 +45,7 @@ Each ingested structured log event is normalized to:
 1. Level mapping:
    - protobuf enum -> lowercase string.
 2. Entry type mapping:
-   - `STANDARD -> standard`, `ASCII -> ascii`, `DUMP -> dump`.
+   - `STANDARD -> standard`, `ASCII -> ascii`, `DUMP -> dump`, `PROFILE -> profile`.
 3. Timestamp handling:
    - if protobuf timestamp exists, use as `event_time`.
    - else use current daemon time.
