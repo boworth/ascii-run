@@ -27,6 +27,7 @@ Execution alignment checkpoint completed: `docs/alignment-checkpoint-2026-04-03.
 - [x] Integration tests: ingestion -> DuckDB correctness
   - [x] Daemon route -> worker -> DuckDB structured E2E test
 - [x] Integration tests: reconnect/offline + DB consistency
+  - [x] Logger gRPC offline/reconnect queue drain integration test
 - [x] Query contract tests (pre-MCP)
 - [x] Documentation pass (DB/query-first architecture)
 
