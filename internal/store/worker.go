@@ -32,15 +32,18 @@ type Stats struct {
 	Flushed    int64
 	Errors     int64
 	QueueDepth int
+	LastError  string
 }
 
 type Worker struct {
 	cfg Config
 
-	ch     chan Input
-	stopCh chan struct{}
-	wg     sync.WaitGroup
-	sinkMu sync.Mutex
+	ch      chan Input
+	stopCh  chan struct{}
+	wg      sync.WaitGroup
+	sinkMu  sync.Mutex
+	errMu   sync.Mutex
+	lastErr string
 
 	eventSeq atomic.Int64
 	received atomic.Int64
@@ -113,6 +116,7 @@ func (w *Worker) BeginRun(run RunMeta) error {
 	defer w.sinkMu.Unlock()
 	if err := w.cfg.Sink.BeginRun(context.Background(), run); err != nil {
 		w.errors.Add(1)
+		w.setLastError(err)
 		return err
 	}
 	return nil
@@ -126,18 +130,23 @@ func (w *Worker) EndRun(run RunMeta) error {
 	defer w.sinkMu.Unlock()
 	if err := w.cfg.Sink.EndRun(context.Background(), run); err != nil {
 		w.errors.Add(1)
+		w.setLastError(err)
 		return err
 	}
 	return nil
 }
 
 func (w *Worker) Stats() Stats {
+	w.errMu.Lock()
+	lastErr := w.lastErr
+	w.errMu.Unlock()
 	return Stats{
 		Received:   w.received.Load(),
 		Dropped:    w.dropped.Load(),
 		Flushed:    w.flushed.Load(),
 		Errors:     w.errors.Load(),
 		QueueDepth: len(w.ch),
+		LastError:  lastErr,
 	}
 }
 
@@ -162,6 +171,7 @@ func (w *Worker) loop() {
 		w.sinkMu.Unlock()
 		if err != nil {
 			w.errors.Add(1)
+			w.setLastError(err)
 			return
 		}
 		w.flushed.Add(int64(len(pendingEvents)))
@@ -169,45 +179,65 @@ func (w *Worker) loop() {
 		clear(dedup)
 	}
 
+	apply := func(in Input) {
+		ev := w.normalize(in)
+		pendingEvents = append(pendingEvents, ev)
+
+		dk := ev.RunID + "|" + ev.ProcessName + "|" + ev.DedupKey
+		agg := dedup[dk]
+		if agg == nil {
+			dedup[dk] = &DedupAggregate{
+				RunID:            ev.RunID,
+				ProcessName:      ev.ProcessName,
+				DedupKey:         ev.DedupKey,
+				Message:          ev.Message,
+				SourceFile:       ev.SourceFile,
+				SourceFunc:       ev.SourceFunc,
+				Level:            ev.Level,
+				Component:        ev.Component,
+				Count:            1,
+				FirstSeen:        ev.EventTime,
+				LastSeen:         ev.EventTime,
+				SampleFieldsJSON: ev.FieldsJSON,
+			}
+			return
+		}
+		agg.Count++
+		if ev.EventTime.Before(agg.FirstSeen) {
+			agg.FirstSeen = ev.EventTime
+		}
+		if ev.EventTime.After(agg.LastSeen) {
+			agg.LastSeen = ev.EventTime
+		}
+	}
+
 	for {
 		select {
 		case <-w.stopCh:
-			flush()
-			return
+			for {
+				select {
+				case in := <-w.ch:
+					apply(in)
+				default:
+					flush()
+					return
+				}
+			}
 		case <-ticker.C:
 			flush()
 		case in := <-w.ch:
-			ev := w.normalize(in)
-			pendingEvents = append(pendingEvents, ev)
-
-			dk := ev.RunID + "|" + ev.ProcessName + "|" + ev.DedupKey
-			agg := dedup[dk]
-			if agg == nil {
-				dedup[dk] = &DedupAggregate{
-					RunID:            ev.RunID,
-					ProcessName:      ev.ProcessName,
-					DedupKey:         ev.DedupKey,
-					Message:          ev.Message,
-					SourceFile:       ev.SourceFile,
-					SourceFunc:       ev.SourceFunc,
-					Level:            ev.Level,
-					Component:        ev.Component,
-					Count:            1,
-					FirstSeen:        ev.EventTime,
-					LastSeen:         ev.EventTime,
-					SampleFieldsJSON: ev.FieldsJSON,
-				}
-				continue
-			}
-			agg.Count++
-			if ev.EventTime.Before(agg.FirstSeen) {
-				agg.FirstSeen = ev.EventTime
-			}
-			if ev.EventTime.After(agg.LastSeen) {
-				agg.LastSeen = ev.EventTime
-			}
+			apply(in)
 		}
 	}
+}
+
+func (w *Worker) setLastError(err error) {
+	if err == nil {
+		return
+	}
+	w.errMu.Lock()
+	w.lastErr = err.Error()
+	w.errMu.Unlock()
 }
 
 func (w *Worker) normalize(in Input) CanonicalEvent {

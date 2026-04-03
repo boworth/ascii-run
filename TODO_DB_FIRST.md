@@ -21,7 +21,7 @@ Policy lock (completed): MCP reads only from the formatted DuckDB query layer.
 - [x] Add observability for ingestion/store
 
 ## Phase 3: verification
-- [ ] Integration tests: ingestion -> DuckDB correctness
+- [x] Integration tests: ingestion -> DuckDB correctness
 - [ ] Integration tests: reconnect/offline + DB consistency
 - [ ] Query contract tests (pre-MCP)
 - [ ] Documentation pass (DB/query-first architecture)

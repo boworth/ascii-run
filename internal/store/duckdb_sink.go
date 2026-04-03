@@ -198,12 +198,7 @@ func (s *DuckDBSink) Flush(ctx context.Context, b Batch) error {
 				count = log_dedup.count + excluded.count,
 				first_seen = LEAST(log_dedup.first_seen, excluded.first_seen),
 				last_seen = GREATEST(log_dedup.last_seen, excluded.last_seen),
-				sample_fields_json = excluded.sample_fields_json,
-				level = excluded.level,
-				component = excluded.component,
-				source_func = excluded.source_func,
-				message = excluded.message,
-				source_file = excluded.source_file
+				sample_fields_json = excluded.sample_fields_json
 		`)
 		if err != nil {
 			return err
@@ -305,14 +300,14 @@ func (s *DuckDBSink) migrate(ctx context.Context) error {
 			CREATE INDEX IF NOT EXISTS idx_events_run_process_dedup_time
 				ON log_events(run_id, process_name, dedup_key, event_time);
 
-			CREATE INDEX IF NOT EXISTS idx_dedup_run_process_last_seen
-				ON log_dedup(run_id, process_name, last_seen);
-
 			CREATE INDEX IF NOT EXISTS idx_dedup_run_process_component_level
 				ON log_dedup(run_id, process_name, component, level);
 
 			CREATE INDEX IF NOT EXISTS idx_dedup_run_process_source
 				ON log_dedup(run_id, process_name, source_file, source_func);
+		`},
+		{id: "0003_drop_incompatible_last_seen_index", sql: `
+			DROP INDEX IF EXISTS idx_dedup_run_process_last_seen;
 		`},
 	}
 
