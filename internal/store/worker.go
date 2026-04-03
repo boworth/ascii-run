@@ -95,6 +95,15 @@ func (w *Worker) Ingest(in Input) {
 	}
 }
 
+func (w *Worker) SetSink(s Sink) {
+	if s == nil {
+		s = NoopSink{}
+	}
+	w.sinkMu.Lock()
+	w.cfg.Sink = s
+	w.sinkMu.Unlock()
+}
+
 func (w *Worker) BeginRun(run RunMeta) error {
 	if run.StartedAt.IsZero() {
 		run.StartedAt = time.Now()

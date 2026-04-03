@@ -1,0 +1,262 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+
+	_ "github.com/marcboeker/go-duckdb"
+)
+
+const duckdbDriverName = "duckdb"
+
+type DuckDBSink struct {
+	db *sql.DB
+}
+
+type DuckDBConfig struct {
+	Path string
+}
+
+func NewDuckDBSink(cfg DuckDBConfig) (*DuckDBSink, error) {
+	if cfg.Path == "" {
+		return nil, fmt.Errorf("duckdb path is required")
+	}
+	if err := os.MkdirAll(filepath.Dir(cfg.Path), 0755); err != nil {
+		return nil, fmt.Errorf("create duckdb dir: %w", err)
+	}
+	db, err := sql.Open(duckdbDriverName, cfg.Path)
+	if err != nil {
+		return nil, fmt.Errorf("open duckdb: %w", err)
+	}
+	if err := db.Ping(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("ping duckdb: %w", err)
+	}
+
+	s := &DuckDBSink{db: db}
+	if err := s.migrate(context.Background()); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *DuckDBSink) Close() error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	return s.db.Close()
+}
+
+func (s *DuckDBSink) BeginRun(ctx context.Context, run RunMeta) error {
+	if run.RunID == "" || run.ProcessName == "" {
+		return fmt.Errorf("run metadata incomplete")
+	}
+	if run.StartedAt.IsZero() {
+		run.StartedAt = time.Now()
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	// v1 lifecycle policy: keep only most recent run.
+	if _, err := tx.ExecContext(ctx, `DELETE FROM runs;`); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM log_events;`); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM log_dedup;`); err != nil {
+		return err
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO runs (run_id, process_name, started_at, ended_at, status)
+		VALUES (?, ?, ?, NULL, ?)
+	`, run.RunID, run.ProcessName, run.StartedAt, statusOrDefault(run.Status, "running")); err != nil {
+		return err
+	}
+
+	return tx.Commit()
+}
+
+func (s *DuckDBSink) EndRun(ctx context.Context, run RunMeta) error {
+	if run.RunID == "" {
+		return nil
+	}
+	if run.EndedAt.IsZero() {
+		run.EndedAt = time.Now()
+	}
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE runs
+		SET ended_at = ?, status = ?
+		WHERE run_id = ?
+	`, run.EndedAt, statusOrDefault(run.Status, "stopped"), run.RunID)
+	return err
+}
+
+func (s *DuckDBSink) Flush(ctx context.Context, b Batch) error {
+	if len(b.Events) == 0 && len(b.DedupUpserts) == 0 {
+		return nil
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	if len(b.Events) > 0 {
+		stmt, err := tx.PrepareContext(ctx, `
+			INSERT INTO log_events (
+				event_id, run_id, process_name, process_pid, event_time, ingested_at,
+				level, entry_type, component, message, source_file, source_line, source_func,
+				fields_json, dedup_key
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`)
+		if err != nil {
+			return err
+		}
+		for _, ev := range b.Events {
+			if _, err := stmt.ExecContext(ctx,
+				ev.EventID, ev.RunID, ev.ProcessName, ev.ProcessPID, ev.EventTime, ev.IngestedAt,
+				ev.Level, ev.EntryType, ev.Component, ev.Message, ev.SourceFile, ev.SourceLine, ev.SourceFunc,
+				ev.FieldsJSON, ev.DedupKey,
+			); err != nil {
+				_ = stmt.Close()
+				return err
+			}
+		}
+		if err := stmt.Close(); err != nil {
+			return err
+		}
+	}
+
+	if len(b.DedupUpserts) > 0 {
+		for _, d := range b.DedupUpserts {
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO log_dedup (
+					run_id, process_name, dedup_key, message, source_file, source_func,
+					level, component, count, first_seen, last_seen, sample_fields_json
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				ON CONFLICT (run_id, process_name, dedup_key) DO UPDATE SET
+					count = log_dedup.count + excluded.count,
+					first_seen = LEAST(log_dedup.first_seen, excluded.first_seen),
+					last_seen = GREATEST(log_dedup.last_seen, excluded.last_seen),
+					sample_fields_json = excluded.sample_fields_json,
+					level = excluded.level,
+					component = excluded.component,
+					source_func = excluded.source_func,
+					message = excluded.message,
+					source_file = excluded.source_file
+			`,
+				d.RunID, d.ProcessName, d.DedupKey, d.Message, d.SourceFile, d.SourceFunc,
+				d.Level, d.Component, d.Count, d.FirstSeen, d.LastSeen, d.SampleFieldsJSON,
+			); err != nil {
+				return err
+			}
+		}
+	}
+
+	return tx.Commit()
+}
+
+func (s *DuckDBSink) migrate(ctx context.Context) error {
+	if _, err := s.db.ExecContext(ctx, `
+		CREATE TABLE IF NOT EXISTS schema_migrations (
+			id TEXT PRIMARY KEY,
+			applied_at TIMESTAMP NOT NULL
+		);
+	`); err != nil {
+		return fmt.Errorf("create schema_migrations: %w", err)
+	}
+
+	migrations := []struct {
+		id  string
+		sql string
+	}{
+		{id: "0001_init", sql: `
+			CREATE TABLE IF NOT EXISTS runs (
+				run_id TEXT PRIMARY KEY,
+				process_name TEXT NOT NULL,
+				started_at TIMESTAMP NOT NULL,
+				ended_at TIMESTAMP,
+				status TEXT NOT NULL
+			);
+
+			CREATE TABLE IF NOT EXISTS log_events (
+				event_id BIGINT,
+				run_id TEXT NOT NULL,
+				process_name TEXT NOT NULL,
+				process_pid BIGINT,
+				event_time TIMESTAMP NOT NULL,
+				ingested_at TIMESTAMP NOT NULL,
+				level TEXT NOT NULL,
+				entry_type TEXT NOT NULL,
+				component TEXT,
+				message TEXT NOT NULL,
+				source_file TEXT,
+				source_line INTEGER,
+				source_func TEXT,
+				fields_json TEXT,
+				dedup_key TEXT NOT NULL
+			);
+
+			CREATE TABLE IF NOT EXISTS log_dedup (
+				run_id TEXT NOT NULL,
+				process_name TEXT NOT NULL,
+				dedup_key TEXT NOT NULL,
+				message TEXT NOT NULL,
+				source_file TEXT,
+				source_func TEXT,
+				level TEXT NOT NULL,
+				component TEXT,
+				count BIGINT NOT NULL,
+				first_seen TIMESTAMP NOT NULL,
+				last_seen TIMESTAMP NOT NULL,
+				sample_fields_json TEXT,
+				PRIMARY KEY (run_id, process_name, dedup_key)
+			);
+		`},
+	}
+
+	for _, m := range migrations {
+		var exists int
+		if err := s.db.QueryRowContext(ctx, `SELECT 1 FROM schema_migrations WHERE id = ? LIMIT 1`, m.id).Scan(&exists); err == nil {
+			continue
+		} else if err != sql.ErrNoRows {
+			return fmt.Errorf("check migration %s: %w", m.id, err)
+		}
+
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, m.sql); err != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("apply migration %s: %w", m.id, err)
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations(id, applied_at) VALUES(?, ?)`, m.id, time.Now()); err != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("record migration %s: %w", m.id, err)
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("commit migration %s: %w", m.id, err)
+		}
+	}
+	return nil
+}
+
+func statusOrDefault(v, fallback string) string {
+	if v == "" {
+		return fallback
+	}
+	return v
+}

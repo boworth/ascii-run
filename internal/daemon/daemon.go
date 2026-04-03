@@ -38,6 +38,12 @@ func PIDPath() string {
 	return filepath.Join(home, AsciiDir, PIDFileName)
 }
 
+// AgentStorePath returns the path to the embedded DuckDB store file.
+func AgentStorePath() string {
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, AsciiDir, "agent_store.duckdb")
+}
+
 // EnsureDir creates ~/.ascii if it doesn't exist.
 func EnsureDir() error {
 	home, _ := os.UserHomeDir()
@@ -97,6 +103,7 @@ type Daemon struct {
 	listener   net.Listener
 	grpcServer *asciigrpc.Server
 	ingestor   *store.Worker
+	dbSink     *store.DuckDBSink
 	mu         sync.Mutex
 	quit       chan struct{}
 }
@@ -228,6 +235,12 @@ func (d *Daemon) Run() error {
 	defer os.Remove(sockPath)
 
 	if d.ingestor != nil {
+		dbSink, err := store.NewDuckDBSink(store.DuckDBConfig{Path: AgentStorePath()})
+		if err != nil {
+			return fmt.Errorf("init embedded duckdb store: %w", err)
+		}
+		d.dbSink = dbSink
+		d.ingestor.SetSink(dbSink)
 		d.ingestor.Start()
 	}
 
@@ -274,6 +287,10 @@ func (d *Daemon) Shutdown() {
 	}
 	if d.ingestor != nil {
 		d.ingestor.Stop()
+	}
+	if d.dbSink != nil {
+		_ = d.dbSink.Close()
+		d.dbSink = nil
 	}
 
 	// stop all running processes
