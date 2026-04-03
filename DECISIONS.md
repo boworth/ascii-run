@@ -69,6 +69,9 @@ How log entries get from the user's process to the harness.
 - Logger client in user's Go code makes gRPC calls to the running harness server
   (individual calls per log entry — e.g. `Log(level, message, fields)`)
 - gRPC chosen for multi-language support later
+- STANDARD entries are queued during disconnect and drained on reconnect (bounded queue)
+- ASCII and DUMP entries are dropped while disconnected (not queued)
+- Raw stdout/stderr stay file-only in v1 and are not written into DuckDB
 
 ### 3. Store & Processing
 Where logs live and how they're queryable.

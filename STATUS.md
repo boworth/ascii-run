@@ -13,8 +13,10 @@ A process manager and logging harness for dev workflows, designed for both human
 - Process lifecycle: run, stop, restart with configurable timeouts (SIGTERM → SIGKILL)
 - Ghost process detection — warns if a prior instance is still running
 - Structured log ingestion path: logger client (`pkg/log`) → gRPC unix socket → daemon routing → per-process ring buffer
-- Raw stdout/stderr fallback capture to `~/.ascii/logs/<process>.log`
+- Raw stdout/stderr fallback capture to `~/.ascii/logs/<process>.log` (file-only in v1, not DB-ingested)
 - 1500-line per-process ring buffer + subscriber system for attach clients
+- Logger reconnect queue behavior for STANDARD entries (offline buffer + reconnect drain)
+- ASCII/DUMP offline behavior locked: dropped when disconnected
 
 ### CLI (Go)
 - `ascii run <name> [profile] [-- args...]` — build + start in background
