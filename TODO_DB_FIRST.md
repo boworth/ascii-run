@@ -25,6 +25,7 @@ Execution alignment checkpoint completed: `docs/alignment-checkpoint-2026-04-03.
 
 ## Phase 3: verification
 - [x] Integration tests: ingestion -> DuckDB correctness
+  - [x] Daemon route -> worker -> DuckDB structured E2E test
 - [x] Integration tests: reconnect/offline + DB consistency
 - [x] Query contract tests (pre-MCP)
 - [x] Documentation pass (DB/query-first architecture)
