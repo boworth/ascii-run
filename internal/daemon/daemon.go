@@ -16,6 +16,7 @@ import (
 	"github.com/bo/ascii/internal/config"
 	asciigrpc "github.com/bo/ascii/internal/grpc"
 	"github.com/bo/ascii/internal/process"
+	"github.com/bo/ascii/internal/store"
 	pb "github.com/bo/ascii/proto/logpb"
 )
 
@@ -94,6 +95,7 @@ type Daemon struct {
 	pidIndex   map[int]*process.Process
 	listener   net.Listener
 	grpcServer *asciigrpc.Server
+	ingestor   *store.Worker
 	mu         sync.Mutex
 	quit       chan struct{}
 }
@@ -104,6 +106,7 @@ func New(cfgPath string, cfg *config.Config) *Daemon {
 		cfgPath:   cfgPath,
 		processes: make(map[string]*process.Process),
 		pidIndex:  make(map[int]*process.Process),
+		ingestor:  store.NewWorker(store.Config{}),
 		quit:      make(chan struct{}),
 	}
 
@@ -182,6 +185,15 @@ func (d *Daemon) RouteLog(pid int, processName string, entry *pb.LogEntry) {
 	}
 
 	target.AppendStructured(line)
+
+	if d.ingestor != nil {
+		d.ingestor.Ingest(store.Input{
+			ProcessName: target.Name,
+			ProcessPID:  target.PID,
+			Entry:       entry,
+			ReceivedAt:  time.Now(),
+		})
+	}
 }
 
 // Run starts the daemon: writes PID file, listens on unix socket, handles signals.
@@ -207,6 +219,10 @@ func (d *Daemon) Run() error {
 	d.listener = listener
 	defer listener.Close()
 	defer os.Remove(sockPath)
+
+	if d.ingestor != nil {
+		d.ingestor.Start()
+	}
 
 	// start gRPC log server
 	d.grpcServer = asciigrpc.New(d)
@@ -248,6 +264,9 @@ func (d *Daemon) Shutdown() {
 	// stop gRPC server
 	if d.grpcServer != nil {
 		d.grpcServer.Stop()
+	}
+	if d.ingestor != nil {
+		d.ingestor.Stop()
 	}
 
 	// stop all running processes

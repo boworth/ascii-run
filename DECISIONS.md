@@ -2,6 +2,16 @@
 
 ## components
 
+## DB-first contract lock (2026-04-03)
+
+**DECIDED (hard rule):**
+- MCP tools must read **only** from the formatted DuckDB-backed query layer.
+- MCP tools must **not** read from the in-memory ring buffer directly.
+- MCP tools must **not** query DuckDB directly from tool handlers; they call a single internal query service interface.
+- Ring buffer remains a TUI/attach UX buffer, not an agent data source.
+
+This contract is locked before MCP implementation so all query semantics are defined and tested at the DB layer first.
+
 ### 1. Logger API
 What the developer imports and calls in their code.
 
@@ -28,7 +38,7 @@ Where logs live and how they're queryable.
 - The raw log stream from the process is consumed by a **worker/processor**.
 - The worker forks the stream into two separate outputs:
   1. **Frontend buffer** — in-memory ring buffer for the TUI. Max 1500 rows per process.
-     Human-readable format, optimized for display.
+     Human-readable format, optimized for display. **Not a source for MCP queries.**
   2. **Agent store** — a curated, deduplicated, structured DB optimized for MCP queries.
      This is a processed/interpreted version of the logs, not a raw dump.
 - The worker handles: dedup, keyword extraction, source context attachment, grouping,
@@ -40,6 +50,7 @@ Where logs live and how they're queryable.
 - Dedup is strict: only exact same message + source path = same entry. Count + first/last seen as metadata.
 - Agent store keeps full deduped logs for the entire run.
 - Search tool: flexible keyword/term search across all fields.
+- A single internal query layer is the only read path for agent tooling.
 
 **OPEN:**
 - Worker processing pipeline step by step
@@ -119,6 +130,7 @@ The agent-facing query interface.
   2. Drill-down — agent picks a key, gets full structured context (source location, fields, etc.)
 - No pagination — the tool design ensures responses are already scoped tight enough
 - MCP server is a component of the Go harness, queries the same agent store the worker writes to
+- MCP handler code is forbidden from reading ring buffers directly; all reads go through the query service
 
 **OPEN:**
 - Exact tool definitions and response formats

@@ -1,0 +1,39 @@
+# TODO — DB-first execution plan
+
+Policy lock (completed): MCP reads only from the formatted DuckDB query layer.
+
+## Phase 0: contract + baseline
+- [x] Baseline + DB-first contract lock
+  - [x] Lock architecture rule in `DECISIONS.md`
+  - [x] Update `STATUS.md` to reflect DB-first order
+
+## Phase 1: data model first
+- [x] Define canonical log model (ingestion contract)
+- [x] Design DuckDB schema (v1)
+- [x] Define query patterns before implementation
+- [x] Define internal query service interface (single read path)
+
+## Phase 2: storage pipeline
+- [x] Build ingestion worker pipeline
+- [ ] Implement run lifecycle semantics (clear on new run)
+- [ ] Implement DuckDB writer + schema bootstrap/migrations
+- [ ] Implement indexes and query-time optimization
+- [ ] Add observability for ingestion/store
+
+## Phase 3: verification
+- [ ] Integration tests: ingestion -> DuckDB correctness
+- [ ] Integration tests: reconnect/offline + DB consistency
+- [ ] Query contract tests (pre-MCP)
+- [ ] Documentation pass (DB/query-first architecture)
+
+## Phase 4: MCP only after DB/query layer is ready
+- [ ] Implement MCP scaffold using query layer only
+- [ ] Implement MCP read-only tools backed only by DB
+- [ ] Implement MCP process-control tools (optional)
+
+## Phase 5: hardening + release
+- [ ] Daemon robustness hardening
+- [ ] CLI debug/read tooling for DB query validation
+- [ ] CLI + packaging hardening
+- [ ] Multi-language smoke validation
+- [ ] Release/readiness pass

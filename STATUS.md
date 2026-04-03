@@ -12,8 +12,9 @@ A process manager and logging harness for dev workflows, designed for both human
 - Build-before-run (Makefile-based, language-agnostic)
 - Process lifecycle: run, stop, restart with configurable timeouts (SIGTERM → SIGKILL)
 - Ghost process detection — warns if a prior instance is still running
-- Log capture from stdout/stderr into a 1500-line ring buffer
-- Subscriber system for multiple simultaneous attach clients
+- Structured log ingestion path: logger client (`pkg/log`) → gRPC unix socket → daemon routing → per-process ring buffer
+- Raw stdout/stderr fallback capture to `~/.ascii/logs/<process>.log`
+- 1500-line per-process ring buffer + subscriber system for attach clients
 
 ### CLI (Go)
 - `ascii run <name> [profile] [-- args...]` — build + start in background
@@ -44,37 +45,27 @@ A process manager and logging harness for dev workflows, designed for both human
 - Mock mode (`--mock`) for development
 - Stream mode: reads JSON log events from fd3 (piped by `ascii attach`)
 
-## what's next
+## what's next (DB-first)
 
-### 1. Go logger client library
-The custom `log` package that developers import. Needs to:
-- Capture structured fields, source location (file/line/func) automatically
-- Support deep nesting and grouping
-- Support the ASCII display type for agent status blocks
-- Send structured entries to the harness via gRPC (not just stdout)
-- Fall back to slog/stdout when harness isn't running
+### 1. Baseline + DB-first contract lock (in progress)
+- MCP must read only from the formatted DuckDB query layer
+- Ring buffer is for TUI/attach only
+- Query semantics must be defined and tested before MCP implementation
 
-### 2. gRPC transport
-- Proto definitions for log entries (level, message, fields, source, component)
-- Server in the harness that receives structured logs
-- Client in the logger library
-- Replaces raw stdout capture with rich structured data
+### 2. Canonical model + DuckDB schema
+- Define normalized ingestion contract from protobuf entries
+- Define v1 DuckDB schema (run metadata + deduped entries + timestamps/counts)
+- Lock dedup rule: exact `message + source_file`
 
-### 3. DuckDB agent store
-- Worker/processor that takes structured log entries and writes to DuckDB
-- Dedup (exact message + source path), occurrence counting
-- Multi-key indexing: component, level, file, function
-- 100ms batch flush interval
-- Queryable by the MCP server
+### 3. Query patterns before MCP
+- Define and test query contracts first (status overview, errors, inspect key, search)
+- Implement internal query service interface used by future MCP handlers
 
-### 4. MCP server (Claude Code integration)
-- stdio transport for Claude Code
-- Tools: status overview, error search, log inspect (progressive disclosure)
-- Agent can start/stop/restart processes (with user permission)
-- Responses optimized for minimal token usage
+### 4. Worker + DuckDB pipeline
+- Add worker that consumes structured entries and writes batched updates (~100ms)
+- Add indexes for component, level, source_file, source_func
+- Clear/rotate store on new run (current policy)
 
-### 5. polish
-- `go install` support for PATH installation
-- Daemon resilience (recover from crashes, re-adopt orphans)
-- Config validation improvements
-- Multi-language testing (Python, TS, C++)
+### 5. Then MCP
+- Implement stdio MCP tools strictly through the query service
+- No direct ring buffer reads in MCP
