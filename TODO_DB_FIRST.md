@@ -2,6 +2,8 @@
 
 Policy lock (completed): MCP reads only from the formatted DuckDB query layer.
 
+Execution alignment checkpoint completed: `docs/alignment-checkpoint-2026-04-03.md`.
+
 ## Phase 0: contract + baseline
 - [x] Baseline + DB-first contract lock
   - [x] Lock architecture rule in `DECISIONS.md`
