@@ -10,5 +10,8 @@ frontend/node_modules/
 .ascii/
 ascii.yaml
 
+# generated protobuf
+proto/logpb/
+
 # os
 .DS_Store
