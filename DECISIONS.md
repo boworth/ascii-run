@@ -22,6 +22,28 @@ What the developer imports and calls in their code.
 - Custom API, fallback to slog+stdout when harness isn't running
 - Default config works out of the box, optional config file overrides
 
+### 1b. Inline Profiler (extension of Logger API)
+
+**DECIDED:**
+- `log.Profile("funcName")` returns a handle; `.Done()` on defer captures timing + mem delta.
+- Uses `defer` pattern: `defer log.Profile("PriceSignal").Done()`
+- Captures per call: wall time (clock_gettime), heap alloc delta (ReadMemStats before/after).
+- Shipped over existing gRPC as DUMP-type entries (backend only, never hits TUI).
+- Daemon aggregates per function name over a rolling window: p50, p99, max, min, avg, call count, allocs.
+- MCP queries this data — "which functions are slowest", "p99 on X", "what's allocating".
+- No benchmarking (re-execution). This is real production measurement of real calls.
+- Overhead budget: ~20-50ns per decorated call (two clock reads + memstats snapshot).
+
+**Design constraints:**
+- Decorator is opt-in per call site. No automatic instrumentation.
+- Results are purely for MCP/agent consumption. Never rendered in TUI.
+- Rolling window size TBD — needs to be long enough for meaningful percentiles but bounded in memory.
+
+**OPEN:**
+- Exact rolling window duration / max samples
+- Whether to support nested profiles (profile within a profile)
+- Memory measurement granularity — full ReadMemStats is ~1µs, may want lighter approach
+
 ### 2. Transport
 How log entries get from the user's process to the harness.
 
