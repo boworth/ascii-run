@@ -6,6 +6,7 @@ Execution alignment checkpoint completed: `docs/alignment-checkpoint-2026-04-03.
 Log behavior lock completed: `docs/log-behavior-lock-v1.md`.
 DuckDB store design lock completed: `docs/duckdb-store-design-lock-v1.md`.
 Worker pipeline lock completed: `docs/worker-pipeline-lock-v1.md`.
+DuckDB index optimization lock completed: `docs/duckdb-index-query-optimization-v1.md`.
 
 ## Phase 0: contract + baseline
 - [x] Baseline + DB-first contract lock

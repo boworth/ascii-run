@@ -39,3 +39,8 @@ These indexes map directly to locked query patterns:
 - dedup drill-down over time
 
 Full-text style search over `fields_json` remains a scan in v1 and can be optimized later based on real usage.
+
+## Verification
+
+- `internal/store/indexes_integration_test.go` asserts expected index names exist in DuckDB after migrations.
+- Query contract tests in `internal/query/service_contract_test.go` validate query behavior over indexed paths.
