@@ -21,6 +21,7 @@ Execution alignment checkpoint completed: `docs/alignment-checkpoint-2026-04-03.
 - [x] Implement DuckDB writer + schema bootstrap/migrations
 - [x] Implement indexes and query-time optimization
 - [x] Add observability for ingestion/store
+  - [x] Add daemon metrics integration test coverage
 
 ## Phase 3: verification
 - [x] Integration tests: ingestion -> DuckDB correctness
