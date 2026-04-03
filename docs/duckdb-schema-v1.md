@@ -100,22 +100,34 @@ CREATE TABLE IF NOT EXISTS log_dedup (
 
 ## Indexes (v1)
 
+Implemented index strategy is query-driven and avoids indexes that conflict with
+frequently updated `ON CONFLICT DO UPDATE` columns in `log_dedup`.
+
 ```sql
+CREATE INDEX IF NOT EXISTS idx_runs_process_started
+  ON runs(process_name, started_at);
+
 CREATE INDEX IF NOT EXISTS idx_events_run_process_time
   ON log_events(run_id, process_name, event_time);
 
-CREATE INDEX IF NOT EXISTS idx_events_component_level
-  ON log_events(component, level);
+CREATE INDEX IF NOT EXISTS idx_events_run_process_component_level
+  ON log_events(run_id, process_name, component, level);
 
-CREATE INDEX IF NOT EXISTS idx_events_source
-  ON log_events(source_file, source_func);
+CREATE INDEX IF NOT EXISTS idx_events_run_process_source
+  ON log_events(run_id, process_name, source_file, source_func);
 
-CREATE INDEX IF NOT EXISTS idx_dedup_component_level
-  ON log_dedup(component, level);
+CREATE INDEX IF NOT EXISTS idx_events_run_process_dedup_time
+  ON log_events(run_id, process_name, dedup_key, event_time);
 
-CREATE INDEX IF NOT EXISTS idx_dedup_source
-  ON log_dedup(source_file, source_func);
+CREATE INDEX IF NOT EXISTS idx_dedup_run_process_component_level
+  ON log_dedup(run_id, process_name, component, level);
+
+CREATE INDEX IF NOT EXISTS idx_dedup_run_process_source
+  ON log_dedup(run_id, process_name, source_file, source_func);
 ```
+
+Note: `idx_dedup_run_process_last_seen` was intentionally removed because updates
+on indexed columns inside DuckDB upsert path caused binder errors in integration tests.
 
 ## Non-goals (v1)
 
