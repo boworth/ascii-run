@@ -21,6 +21,7 @@ A process manager and logging harness for dev workflows, designed for both human
 - `ascii stop <name>` — graceful shutdown
 - `ascii restart <name>` — stop + build + start
 - `ascii status` — show all processes and state
+- `ascii metrics` — show ingestion/store counters (route, worker, duckdb)
 - `ascii attach <name>` — open TUI to watch a running process
 - `ascii add [path]` — validate and add a project (detects language, checks for Makefile)
 - `ascii list` — show configured processes
@@ -47,25 +48,17 @@ A process manager and logging harness for dev workflows, designed for both human
 
 ## what's next (DB-first)
 
-### 1. Baseline + DB-first contract lock (in progress)
-- MCP must read only from the formatted DuckDB query layer
-- Ring buffer is for TUI/attach only
-- Query semantics must be defined and tested before MCP implementation
+### Completed foundation
+- DB-first contract lock is in place (MCP must read via query layer only)
+- Canonical log model + DuckDB schema docs are defined
+- Ingestion worker writes canonical events + dedup aggregates
+- Embedded DuckDB sink, migrations, and indexes are implemented
+- Route/worker/store observability is implemented (`ascii metrics`)
+- Integration tests cover ingestion correctness and offline/reconnect consistency
+- Pre-MCP DuckDB query service + query contract tests are implemented
 
-### 2. Canonical model + DuckDB schema
-- Define normalized ingestion contract from protobuf entries
-- Define v1 DuckDB schema (run metadata + deduped entries + timestamps/counts)
-- Lock dedup rule: exact `message + source_file`
-
-### 3. Query patterns before MCP
-- Define and test query contracts first (status overview, errors, inspect key, search)
-- Implement internal query service interface used by future MCP handlers
-
-### 4. Worker + DuckDB pipeline
-- Add worker that consumes structured entries and writes batched updates (~100ms)
-- Add indexes for component, level, source_file, source_func
-- Clear/rotate store on new run (current policy)
-
-### 5. Then MCP
-- Implement stdio MCP tools strictly through the query service
-- No direct ring buffer reads in MCP
+### Next
+1. Implement MCP stdio scaffold wired only to `internal/query` service
+2. Implement MCP read-only tools backed strictly by DuckDB query methods
+3. Add optional process-control MCP tools (separate pass)
+4. Hardening pass (daemon resilience, packaging/assets, multi-language smoke)

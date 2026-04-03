@@ -74,10 +74,9 @@ Where logs live and how they're queryable.
 - Search tool: flexible keyword/term search across all fields.
 - A single internal query layer is the only read path for agent tooling.
 
-**OPEN:**
-- Worker processing pipeline step by step
-- Exact DuckDB schema
-- Write buffer accumulation details
+**OPEN (remaining):**
+- Possible future dedup-key refinements (e.g. include source_func for high-collision workloads)
+- Whether to add promoted columns for selected JSON fields based on real query hot paths
 
 ### 4. Runner / Daemon
 The core process manager. This is the most important component — needs to be rock solid.
