@@ -39,6 +39,7 @@ type Worker struct {
 	ch     chan Input
 	stopCh chan struct{}
 	wg     sync.WaitGroup
+	sinkMu sync.Mutex
 
 	eventSeq atomic.Int64
 	received atomic.Int64
@@ -94,6 +95,32 @@ func (w *Worker) Ingest(in Input) {
 	}
 }
 
+func (w *Worker) BeginRun(run RunMeta) error {
+	if run.StartedAt.IsZero() {
+		run.StartedAt = time.Now()
+	}
+	w.sinkMu.Lock()
+	defer w.sinkMu.Unlock()
+	if err := w.cfg.Sink.BeginRun(context.Background(), run); err != nil {
+		w.errors.Add(1)
+		return err
+	}
+	return nil
+}
+
+func (w *Worker) EndRun(run RunMeta) error {
+	if run.EndedAt.IsZero() {
+		run.EndedAt = time.Now()
+	}
+	w.sinkMu.Lock()
+	defer w.sinkMu.Unlock()
+	if err := w.cfg.Sink.EndRun(context.Background(), run); err != nil {
+		w.errors.Add(1)
+		return err
+	}
+	return nil
+}
+
 func (w *Worker) Stats() Stats {
 	return Stats{
 		Received: w.received.Load(),
@@ -119,7 +146,10 @@ func (w *Worker) loop() {
 		for _, agg := range dedup {
 			upserts = append(upserts, *agg)
 		}
-		if err := w.cfg.Sink.Flush(context.Background(), Batch{Events: pendingEvents, DedupUpserts: upserts}); err != nil {
+		w.sinkMu.Lock()
+		err := w.cfg.Sink.Flush(context.Background(), Batch{Events: pendingEvents, DedupUpserts: upserts})
+		w.sinkMu.Unlock()
+		if err != nil {
 			w.errors.Add(1)
 			return
 		}

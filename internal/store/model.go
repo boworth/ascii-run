@@ -43,3 +43,12 @@ type Batch struct {
 	Events       []CanonicalEvent
 	DedupUpserts []DedupAggregate
 }
+
+// RunMeta describes lifecycle boundaries for a process run.
+type RunMeta struct {
+	RunID       string
+	ProcessName string
+	StartedAt   time.Time
+	EndedAt     time.Time
+	Status      string // running|stopped|crashed
+}

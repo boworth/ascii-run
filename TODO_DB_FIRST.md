@@ -15,7 +15,7 @@ Policy lock (completed): MCP reads only from the formatted DuckDB query layer.
 
 ## Phase 2: storage pipeline
 - [x] Build ingestion worker pipeline
-- [ ] Implement run lifecycle semantics (clear on new run)
+- [x] Implement run lifecycle semantics (clear on new run)
 - [ ] Implement DuckDB writer + schema bootstrap/migrations
 - [ ] Implement indexes and query-time optimization
 - [ ] Add observability for ingestion/store

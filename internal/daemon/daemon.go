@@ -93,6 +93,7 @@ type Daemon struct {
 	cfgPath    string
 	processes  map[string]*process.Process
 	pidIndex   map[int]*process.Process
+	runIDs     map[string]string
 	listener   net.Listener
 	grpcServer *asciigrpc.Server
 	ingestor   *store.Worker
@@ -106,6 +107,7 @@ func New(cfgPath string, cfg *config.Config) *Daemon {
 		cfgPath:   cfgPath,
 		processes: make(map[string]*process.Process),
 		pidIndex:  make(map[int]*process.Process),
+		runIDs:    make(map[string]string),
 		ingestor:  store.NewWorker(store.Config{}),
 		quit:      make(chan struct{}),
 	}
@@ -123,6 +125,7 @@ func New(cfgPath string, cfg *config.Config) *Daemon {
 func (d *Daemon) RouteLog(pid int, processName string, entry *pb.LogEntry) {
 	d.mu.Lock()
 	var target *process.Process
+	var runID string
 	if processName != "" {
 		target = d.processes[processName]
 	}
@@ -137,6 +140,9 @@ func (d *Daemon) RouteLog(pid int, processName string, entry *pb.LogEntry) {
 				}
 			}
 		}
+	}
+	if target != nil {
+		runID = d.runIDs[target.Name]
 	}
 	d.mu.Unlock()
 
@@ -188,6 +194,7 @@ func (d *Daemon) RouteLog(pid int, processName string, entry *pb.LogEntry) {
 
 	if d.ingestor != nil {
 		d.ingestor.Ingest(store.Input{
+			RunID:       runID,
 			ProcessName: target.Name,
 			ProcessPID:  target.PID,
 			Entry:       entry,
@@ -281,8 +288,27 @@ func (d *Daemon) Shutdown() {
 			}(p)
 		}
 	}
+	runs := make(map[string]string, len(d.runIDs))
+	for name, runID := range d.runIDs {
+		runs[name] = runID
+	}
+	d.runIDs = make(map[string]string)
 	d.mu.Unlock()
 	wg.Wait()
+
+	if d.ingestor != nil {
+		for name, runID := range runs {
+			if runID == "" {
+				continue
+			}
+			_ = d.ingestor.EndRun(store.RunMeta{
+				RunID:       runID,
+				ProcessName: name,
+				EndedAt:     time.Now(),
+				Status:      "stopped",
+			})
+		}
+	}
 
 	if d.listener != nil {
 		d.listener.Close()
@@ -428,11 +454,22 @@ func (d *Daemon) cmdRun(name string, profile string, extraArgs []string) Respons
 		return Response{OK: false, Error: err.Error()}
 	}
 
+	runID := newRunID(name)
 	d.mu.Lock()
 	d.pidIndex[p.PID] = p
+	d.runIDs[name] = runID
 	d.mu.Unlock()
 
-	return Response{OK: true, Data: map[string]int{"pid": p.PID}}
+	if d.ingestor != nil {
+		_ = d.ingestor.BeginRun(store.RunMeta{
+			RunID:       runID,
+			ProcessName: name,
+			StartedAt:   time.Now(),
+			Status:      "running",
+		})
+	}
+
+	return Response{OK: true, Data: map[string]interface{}{"pid": p.PID, "run_id": runID}}
 }
 
 func (d *Daemon) cmdStop(name string) Response {
@@ -448,9 +485,21 @@ func (d *Daemon) cmdStop(name string) Response {
 		return Response{OK: false, Error: err.Error()}
 	}
 
+	var runID string
 	d.mu.Lock()
 	delete(d.pidIndex, pid)
+	runID = d.runIDs[name]
+	delete(d.runIDs, name)
 	d.mu.Unlock()
+
+	if d.ingestor != nil && runID != "" {
+		_ = d.ingestor.EndRun(store.RunMeta{
+			RunID:       runID,
+			ProcessName: name,
+			EndedAt:     time.Now(),
+			Status:      "stopped",
+		})
+	}
 
 	return Response{OK: true}
 }
@@ -468,14 +517,25 @@ func (d *Daemon) cmdRestart(name string) Response {
 		return Response{OK: false, Error: err.Error()}
 	}
 
+	runID := newRunID(name)
 	d.mu.Lock()
 	if oldPID > 0 {
 		delete(d.pidIndex, oldPID)
 	}
 	d.pidIndex[p.PID] = p
+	d.runIDs[name] = runID
 	d.mu.Unlock()
 
-	return Response{OK: true, Data: map[string]int{"pid": p.PID}}
+	if d.ingestor != nil {
+		_ = d.ingestor.BeginRun(store.RunMeta{
+			RunID:       runID,
+			ProcessName: name,
+			StartedAt:   time.Now(),
+			Status:      "running",
+		})
+	}
+
+	return Response{OK: true, Data: map[string]interface{}{"pid": p.PID, "run_id": runID}}
 }
 
 func (d *Daemon) cmdStatus() Response {
@@ -560,6 +620,11 @@ func (d *Daemon) cmdReload() Response {
 			d.pidIndex[p.PID] = p
 		}
 	}
+	for name := range d.runIDs {
+		if _, exists := d.processes[name]; !exists {
+			delete(d.runIDs, name)
+		}
+	}
 	d.mu.Unlock()
 
 	return Response{OK: true}
@@ -600,6 +665,10 @@ func IsRunning() bool {
 }
 
 // SendRequest sends a request to the running daemon and returns the response.
+func newRunID(processName string) string {
+	return fmt.Sprintf("%s-%d", processName, time.Now().UnixNano())
+}
+
 func SendRequest(req Request) (*Response, error) {
 	conn, err := net.Dial("unix", SocketPath())
 	if err != nil {
