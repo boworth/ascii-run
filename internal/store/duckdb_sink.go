@@ -84,7 +84,10 @@ func (s *DuckDBSink) BeginRun(ctx context.Context, run RunMeta) error {
 		return err
 	}
 
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	return s.analyze(ctx)
 }
 
 func (s *DuckDBSink) EndRun(ctx context.Context, run RunMeta) error {
@@ -140,28 +143,36 @@ func (s *DuckDBSink) Flush(ctx context.Context, b Batch) error {
 	}
 
 	if len(b.DedupUpserts) > 0 {
+		stmt, err := tx.PrepareContext(ctx, `
+			INSERT INTO log_dedup (
+				run_id, process_name, dedup_key, message, source_file, source_func,
+				level, component, count, first_seen, last_seen, sample_fields_json
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT (run_id, process_name, dedup_key) DO UPDATE SET
+				count = log_dedup.count + excluded.count,
+				first_seen = LEAST(log_dedup.first_seen, excluded.first_seen),
+				last_seen = GREATEST(log_dedup.last_seen, excluded.last_seen),
+				sample_fields_json = excluded.sample_fields_json,
+				level = excluded.level,
+				component = excluded.component,
+				source_func = excluded.source_func,
+				message = excluded.message,
+				source_file = excluded.source_file
+		`)
+		if err != nil {
+			return err
+		}
 		for _, d := range b.DedupUpserts {
-			if _, err := tx.ExecContext(ctx, `
-				INSERT INTO log_dedup (
-					run_id, process_name, dedup_key, message, source_file, source_func,
-					level, component, count, first_seen, last_seen, sample_fields_json
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-				ON CONFLICT (run_id, process_name, dedup_key) DO UPDATE SET
-					count = log_dedup.count + excluded.count,
-					first_seen = LEAST(log_dedup.first_seen, excluded.first_seen),
-					last_seen = GREATEST(log_dedup.last_seen, excluded.last_seen),
-					sample_fields_json = excluded.sample_fields_json,
-					level = excluded.level,
-					component = excluded.component,
-					source_func = excluded.source_func,
-					message = excluded.message,
-					source_file = excluded.source_file
-			`,
+			if _, err := stmt.ExecContext(ctx,
 				d.RunID, d.ProcessName, d.DedupKey, d.Message, d.SourceFile, d.SourceFunc,
 				d.Level, d.Component, d.Count, d.FirstSeen, d.LastSeen, d.SampleFieldsJSON,
 			); err != nil {
+				_ = stmt.Close()
 				return err
 			}
+		}
+		if err := stmt.Close(); err != nil {
+			return err
 		}
 	}
 
@@ -225,6 +236,31 @@ func (s *DuckDBSink) migrate(ctx context.Context) error {
 				PRIMARY KEY (run_id, process_name, dedup_key)
 			);
 		`},
+		{id: "0002_indexes", sql: `
+			CREATE INDEX IF NOT EXISTS idx_runs_process_started
+				ON runs(process_name, started_at);
+
+			CREATE INDEX IF NOT EXISTS idx_events_run_process_time
+				ON log_events(run_id, process_name, event_time);
+
+			CREATE INDEX IF NOT EXISTS idx_events_run_process_component_level
+				ON log_events(run_id, process_name, component, level);
+
+			CREATE INDEX IF NOT EXISTS idx_events_run_process_source
+				ON log_events(run_id, process_name, source_file, source_func);
+
+			CREATE INDEX IF NOT EXISTS idx_events_run_process_dedup_time
+				ON log_events(run_id, process_name, dedup_key, event_time);
+
+			CREATE INDEX IF NOT EXISTS idx_dedup_run_process_last_seen
+				ON log_dedup(run_id, process_name, last_seen);
+
+			CREATE INDEX IF NOT EXISTS idx_dedup_run_process_component_level
+				ON log_dedup(run_id, process_name, component, level);
+
+			CREATE INDEX IF NOT EXISTS idx_dedup_run_process_source
+				ON log_dedup(run_id, process_name, source_file, source_func);
+		`},
 	}
 
 	for _, m := range migrations {
@@ -250,6 +286,16 @@ func (s *DuckDBSink) migrate(ctx context.Context) error {
 		if err := tx.Commit(); err != nil {
 			return fmt.Errorf("commit migration %s: %w", m.id, err)
 		}
+	}
+	return s.analyze(ctx)
+}
+
+func (s *DuckDBSink) analyze(ctx context.Context) error {
+	if _, err := s.db.ExecContext(ctx, `ANALYZE log_events;`); err != nil {
+		return fmt.Errorf("analyze log_events: %w", err)
+	}
+	if _, err := s.db.ExecContext(ctx, `ANALYZE log_dedup;`); err != nil {
+		return fmt.Errorf("analyze log_dedup: %w", err)
 	}
 	return nil
 }
