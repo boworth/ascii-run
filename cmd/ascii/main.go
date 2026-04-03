@@ -1,0 +1,526 @@
+package main
+
+import (
+	"bufio"
+	"encoding/json"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"syscall"
+	"time"
+
+	"github.com/bo/ascii/internal/config"
+	"github.com/bo/ascii/internal/daemon"
+	"github.com/bo/ascii/internal/process"
+)
+
+func main() {
+	if len(os.Args) < 2 {
+		printUsage()
+		os.Exit(1)
+	}
+
+	cmd := os.Args[1]
+
+	switch cmd {
+	case "daemon":
+		runDaemon()
+	case "run":
+		requireArg(2, "process name")
+		ensureDaemon()
+		name, profile, extra := parseRunArgs(os.Args[2:])
+		cmdRun(name, profile, extra)
+	case "stop":
+		requireArg(2, "process name")
+		cmdStop(os.Args[2])
+	case "restart":
+		requireArg(2, "process name")
+		ensureDaemon()
+		cmdRestart(os.Args[2])
+	case "status":
+		cmdStatus()
+	case "kill-ghost":
+		requireArg(2, "process name")
+		cmdKillGhost(os.Args[2])
+	case "add":
+		path := "."
+		if len(os.Args) > 2 {
+			path = os.Args[2]
+		}
+		cmdAdd(path)
+	case "list":
+		cmdList()
+	case "attach":
+		requireArg(2, "process name")
+		cmdAttach(os.Args[2])
+	default:
+		fmt.Fprintf(os.Stderr, "unknown command: %s\n", cmd)
+		printUsage()
+		os.Exit(1)
+	}
+}
+
+func printUsage() {
+	fmt.Fprintf(os.Stderr, `ascii — process manager for dev workflows
+
+Usage:
+  ascii run <name> [profile] [-- args...]  Build and start a process
+  ascii stop <name>       Stop a running process
+  ascii restart <name>    Restart a process
+  ascii status            Show all process states
+  ascii attach <name>     Open TUI to watch a running process
+  ascii add <path>        Add a project to ascii.yaml
+  ascii list              List configured processes
+  ascii kill-ghost <name> Kill a ghost process from a prior run
+  ascii daemon            Start the daemon (usually auto-started)
+`)
+}
+
+func requireArg(idx int, what string) {
+	if len(os.Args) <= idx {
+		fmt.Fprintf(os.Stderr, "missing argument: %s\n", what)
+		os.Exit(1)
+	}
+}
+
+// ensureDaemon starts the daemon if it's not already running.
+func ensureDaemon() {
+	if daemon.IsRunning() {
+		return
+	}
+
+	// find config
+	cwd, _ := os.Getwd()
+	cfgPath, err := config.FindConfigPath(cwd)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
+	}
+
+	// start daemon as a background process
+	exe, _ := os.Executable()
+	cmd := exec.Command(exe, "daemon", "--config", cfgPath)
+	cmd.Stdout = nil
+	cmd.Stderr = nil
+	cmd.Stdin = nil
+	// fully detach
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err := cmd.Start(); err != nil {
+		fmt.Fprintf(os.Stderr, "failed to start daemon: %v\n", err)
+		os.Exit(1)
+	}
+	cmd.Process.Release()
+
+	// wait for daemon to be ready
+	for i := 0; i < 50; i++ {
+		time.Sleep(100 * time.Millisecond)
+		if daemon.IsRunning() {
+			return
+		}
+	}
+	fmt.Fprintf(os.Stderr, "daemon failed to start within 5s\n")
+	os.Exit(1)
+}
+
+func runDaemon() {
+	var cfgPath string
+	// check for --config flag
+	for i, arg := range os.Args {
+		if arg == "--config" && i+1 < len(os.Args) {
+			cfgPath = os.Args[i+1]
+			break
+		}
+	}
+
+	if cfgPath == "" {
+		cwd, _ := os.Getwd()
+		var err error
+		cfgPath, err = config.FindConfigPath(cwd)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(1)
+		}
+	}
+
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error loading config: %v\n", err)
+		os.Exit(1)
+	}
+
+	d := daemon.New(cfgPath, cfg)
+	if err := d.Run(); err != nil {
+		fmt.Fprintf(os.Stderr, "daemon error: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func sendCmd(req daemon.Request) *daemon.Response {
+	resp, err := daemon.SendRequest(req)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
+	}
+	return resp
+}
+
+// parseRunArgs parses: name [profile] [-- extra args...]
+// e.g. "testproject debug" → name=testproject, profile=debug
+// e.g. "testproject -- --port 8080" → name=testproject, extra=[--port, 8080]
+// e.g. "testproject debug -- --extra" → name=testproject, profile=debug, extra=[--extra]
+func parseRunArgs(args []string) (name, profile string, extra []string) {
+	if len(args) == 0 {
+		return
+	}
+	name = args[0]
+	args = args[1:]
+
+	for i, a := range args {
+		if a == "--" {
+			extra = args[i+1:]
+			return
+		}
+		if profile == "" {
+			profile = a
+		}
+	}
+	return
+}
+
+func cmdRun(name, profile string, extraArgs []string) {
+	resp := sendCmd(daemon.Request{Cmd: "run", Name: name, Profile: profile, Args: extraArgs})
+	if !resp.OK {
+		fmt.Fprintf(os.Stderr, "error: %s\n", resp.Error)
+		// check for ghost process
+		if data, ok := resp.Data.(map[string]interface{}); ok {
+			if pid, ok := data["ghost_pid"]; ok {
+				fmt.Fprintf(os.Stderr, "\nTo kill the ghost process: ascii kill-ghost %s\n", name)
+				_ = pid
+			}
+		}
+		os.Exit(1)
+	}
+	if data, ok := resp.Data.(map[string]interface{}); ok {
+		fmt.Printf("%s started (pid %v)\n", name, data["pid"])
+	}
+}
+
+func cmdStop(name string) {
+	resp := sendCmd(daemon.Request{Cmd: "stop", Name: name})
+	if !resp.OK {
+		fmt.Fprintf(os.Stderr, "error: %s\n", resp.Error)
+		os.Exit(1)
+	}
+	fmt.Printf("%s stopped\n", name)
+}
+
+func cmdRestart(name string) {
+	resp := sendCmd(daemon.Request{Cmd: "restart", Name: name})
+	if !resp.OK {
+		fmt.Fprintf(os.Stderr, "error: %s\n", resp.Error)
+		os.Exit(1)
+	}
+	if data, ok := resp.Data.(map[string]interface{}); ok {
+		fmt.Printf("%s restarted (pid %v)\n", name, data["pid"])
+	}
+}
+
+func cmdStatus() {
+	if !daemon.IsRunning() {
+		fmt.Println("daemon is not running")
+		return
+	}
+
+	resp := sendCmd(daemon.Request{Cmd: "status"})
+	if !resp.OK {
+		fmt.Fprintf(os.Stderr, "error: %s\n", resp.Error)
+		os.Exit(1)
+	}
+
+	// resp.Data is []ProcessInfo as JSON
+	data, _ := json.Marshal(resp.Data)
+	var infos []daemon.ProcessInfo
+	json.Unmarshal(data, &infos)
+
+	if len(infos) == 0 {
+		fmt.Println("no processes configured")
+		return
+	}
+
+	fmt.Printf("%-20s %-10s %-8s %-6s %-10s\n", "NAME", "STATE", "PID", "LANG", "STARTED")
+	fmt.Printf("%-20s %-10s %-8s %-6s %-10s\n", "----", "-----", "---", "----", "-------")
+	for _, info := range infos {
+		pid := "-"
+		if info.PID > 0 {
+			pid = fmt.Sprintf("%d", info.PID)
+		}
+		started := "-"
+		if info.StartedAt != "" {
+			started = info.StartedAt
+		}
+		fmt.Printf("%-20s %-10s %-8s %-6s %-10s\n", info.Name, info.State, pid, info.Lang, started)
+	}
+}
+
+func cmdKillGhost(name string) {
+	// need to find the ghost first
+	cwd, _ := os.Getwd()
+	cfgPath, err := config.FindConfigPath(cwd)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
+	}
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
+	}
+	pcfg, ok := cfg.Processes[name]
+	if !ok {
+		fmt.Fprintf(os.Stderr, "unknown process: %s\n", name)
+		os.Exit(1)
+	}
+
+	pid, err := process.FindGhostPID(pcfg)
+	if err != nil || pid == 0 {
+		fmt.Println("no ghost process found")
+		return
+	}
+
+	fmt.Printf("found ghost process (pid %d). Kill it? [y/N] ", pid)
+	var answer string
+	fmt.Scanln(&answer)
+	if answer != "y" && answer != "Y" {
+		fmt.Println("aborted")
+		return
+	}
+
+	if err := process.KillPID(pid); err != nil {
+		fmt.Fprintf(os.Stderr, "failed to kill: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Printf("killed pid %d\n", pid)
+}
+
+func cmdAdd(path string) {
+	cwd, _ := os.Getwd()
+	cfgPath, err := config.FindConfigPath(cwd)
+	if err != nil {
+		// no config exists yet — create one in cwd
+		cfgPath = filepath.Join(cwd, config.ConfigFileName)
+	}
+
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		// new config
+		cfg = &config.Config{Processes: make(map[string]*config.ProcessConfig)}
+	}
+
+	// resolve path
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "invalid path: %v\n", err)
+		os.Exit(1)
+	}
+
+	// check if Makefile exists at this path
+	if _, err := os.Stat(filepath.Join(absPath, "Makefile")); err != nil {
+		// no Makefile here — check for subdirectories with Makefiles
+		subs := findMakefileDirs(absPath)
+		if len(subs) == 0 {
+			fmt.Fprintf(os.Stderr, "error: no Makefile found at %s\n", absPath)
+			fmt.Fprintf(os.Stderr, "\nascii requires a Makefile with 'build' and 'run' targets.\n")
+			fmt.Fprintf(os.Stderr, "Either add a Makefile to this directory or specify a path:\n")
+			fmt.Fprintf(os.Stderr, "  ascii add <path-to-project>\n")
+			os.Exit(1)
+		}
+		if len(subs) == 1 {
+			// one subdirectory found — use it
+			absPath = subs[0]
+			fmt.Printf("found Makefile at %s\n", absPath)
+		} else {
+			fmt.Fprintf(os.Stderr, "error: no Makefile in current directory, but found %d projects nearby:\n\n", len(subs))
+			for _, s := range subs {
+				rel, _ := filepath.Rel(absPath, s)
+				if rel == "" {
+					rel = s
+				}
+				fmt.Fprintf(os.Stderr, "  ascii add %s\n", rel)
+			}
+			fmt.Fprintf(os.Stderr, "\nSpecify which one to add.\n")
+			os.Exit(1)
+		}
+	}
+
+	// use directory name as process name
+	name := filepath.Base(absPath)
+	proc := &config.ProcessConfig{Path: absPath}
+
+	if err := cfg.AddProcess(name, proc); err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
+	}
+
+	if err := config.Save(cfgPath, cfg); err != nil {
+		fmt.Fprintf(os.Stderr, "error saving config: %v\n", err)
+		os.Exit(1)
+	}
+
+	fmt.Printf("added %s (%s, lang: %s)\n", name, absPath, proc.Lang)
+	fmt.Printf("config: %s\n", cfgPath)
+
+	// tell daemon to reload if running
+	if daemon.IsRunning() {
+		daemon.SendRequest(daemon.Request{Cmd: "reload"})
+	}
+}
+
+func cmdList() {
+	cwd, _ := os.Getwd()
+	cfgPath, err := config.FindConfigPath(cwd)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
+	}
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
+	}
+
+	if len(cfg.Processes) == 0 {
+		fmt.Println("no processes configured")
+		return
+	}
+
+	fmt.Printf("%-20s %-6s %-40s %-20s\n", "NAME", "LANG", "PATH", "BUILD")
+	fmt.Printf("%-20s %-6s %-40s %-20s\n", "----", "----", "----", "-----")
+	for name, proc := range cfg.Processes {
+		fmt.Printf("%-20s %-6s %-40s %-20s\n", name, proc.Lang, proc.Path, proc.Build)
+	}
+}
+
+func cmdAttach(name string) {
+	if !daemon.IsRunning() {
+		fmt.Fprintf(os.Stderr, "daemon is not running\n")
+		os.Exit(1)
+	}
+
+	// connect to daemon
+	conn, err := net.Dial("unix", daemon.SocketPath())
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "cannot connect to daemon: %v\n", err)
+		os.Exit(1)
+	}
+
+	// send attach request
+	reqData, _ := json.Marshal(daemon.Request{Cmd: "attach", Name: name})
+	conn.Write(reqData)
+	conn.Write([]byte("\n"))
+
+	// read initial response
+	reader := bufio.NewReader(conn)
+	firstLine, err := reader.ReadBytes('\n')
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error reading from daemon: %v\n", err)
+		os.Exit(1)
+	}
+	var resp daemon.Response
+	if err := json.Unmarshal(firstLine, &resp); err != nil || !resp.OK {
+		errMsg := "unknown error"
+		if resp.Error != "" {
+			errMsg = resp.Error
+		}
+		fmt.Fprintf(os.Stderr, "attach failed: %s\n", errMsg)
+		os.Exit(1)
+	}
+
+	// create a pipe: Go writes log lines to pw, TUI reads from pr via fd3
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "pipe error: %v\n", err)
+		os.Exit(1)
+	}
+
+	// find tui.ts location — relative to the ascii binary
+	exePath, _ := os.Executable()
+	exeDir := filepath.Dir(exePath)
+	tuiPath := filepath.Join(exeDir, "frontend", "tui.ts")
+	// fallback: check if we're in the source tree
+	if _, err := os.Stat(tuiPath); err != nil {
+		// try relative to cwd
+		tuiPath = filepath.Join("frontend", "tui.ts")
+		if _, err := os.Stat(tuiPath); err != nil {
+			fmt.Fprintf(os.Stderr, "cannot find tui.ts\n")
+			os.Exit(1)
+		}
+	}
+
+	// find bun
+	bunPath, err := exec.LookPath("bun")
+	if err != nil {
+		// try common location
+		home, _ := os.UserHomeDir()
+		bunPath = filepath.Join(home, ".bun", "bin", "bun")
+		if _, err := os.Stat(bunPath); err != nil {
+			fmt.Fprintf(os.Stderr, "bun not found — install bun to use ascii attach\n")
+			os.Exit(1)
+		}
+	}
+
+	// launch TUI with fd3 as the log stream
+	tuiCmd := exec.Command(bunPath, "run", tuiPath)
+	tuiCmd.Stdin = os.Stdin
+	tuiCmd.Stdout = os.Stdout
+	tuiCmd.Stderr = os.Stderr
+	tuiCmd.ExtraFiles = []*os.File{pr} // fd3 = pr
+	tuiCmd.Env = append(os.Environ(), "ASCII_LOG_FD=3")
+
+	if err := tuiCmd.Start(); err != nil {
+		fmt.Fprintf(os.Stderr, "failed to start TUI: %v\n", err)
+		os.Exit(1)
+	}
+	pr.Close() // parent doesn't need the read end
+
+	// pump daemon stream → pipe (which becomes fd3 in TUI)
+	go func() {
+		defer pw.Close()
+		defer conn.Close()
+		buf := make([]byte, 4096)
+		for {
+			n, err := reader.Read(buf)
+			if n > 0 {
+				pw.Write(buf[:n])
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	// wait for TUI to exit
+	tuiCmd.Wait()
+	conn.Close()
+	pw.Close()
+}
+
+// findMakefileDirs looks one level deep for subdirectories containing a Makefile.
+func findMakefileDirs(dir string) []string {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	var found []string
+	for _, e := range entries {
+		if !e.IsDir() || e.Name()[0] == '.' {
+			continue
+		}
+		sub := filepath.Join(dir, e.Name())
+		if _, err := os.Stat(filepath.Join(sub, "Makefile")); err == nil {
+			found = append(found, sub)
+		}
+	}
+	return found
+}

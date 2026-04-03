@@ -1,0 +1,14 @@
+# binaries
+/ascii
+*.exe
+testproject/bin/
+
+# deps
+frontend/node_modules/
+
+# runtime
+.ascii/
+ascii.yaml
+
+# os
+.DS_Store

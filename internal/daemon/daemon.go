@@ -1,0 +1,469 @@
+package daemon
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"sync"
+	"syscall"
+
+	"github.com/bo/ascii/internal/config"
+	"github.com/bo/ascii/internal/process"
+)
+
+const (
+	AsciiDir    = ".ascii"
+	SocketName  = "ascii.sock"
+	PIDFileName = "ascii.pid"
+)
+
+// SocketPath returns the path to the daemon's unix socket.
+func SocketPath() string {
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, AsciiDir, SocketName)
+}
+
+// PIDPath returns the path to the daemon's PID file.
+func PIDPath() string {
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, AsciiDir, PIDFileName)
+}
+
+// EnsureDir creates ~/.ascii if it doesn't exist.
+func EnsureDir() error {
+	home, _ := os.UserHomeDir()
+	return os.MkdirAll(filepath.Join(home, AsciiDir), 0755)
+}
+
+// Request is a command from the CLI to the daemon.
+type Request struct {
+	Cmd     string   `json:"cmd"`              // run, stop, restart, status, attach, kill_ghost
+	Name    string   `json:"name"`             // process name
+	Profile string   `json:"profile,omitempty"` // arg profile name
+	Args    []string `json:"args,omitempty"`    // raw pass-through args
+	// for kill_ghost
+	PID int `json:"pid,omitempty"`
+}
+
+// Response is the daemon's reply.
+type Response struct {
+	OK      bool        `json:"ok"`
+	Error   string      `json:"error,omitempty"`
+	Data    interface{} `json:"data,omitempty"`
+}
+
+// LogEvent is a single log line sent over the attach stream.
+type LogEvent struct {
+	Time   string `json:"time"`
+	Stream string `json:"stream"` // stdout, stderr, system, build
+	Text   string `json:"text"`
+}
+
+// ProcessInfo is returned by status commands.
+type ProcessInfo struct {
+	Name      string `json:"name"`
+	State     string `json:"state"`
+	PID       int    `json:"pid"`
+	Lang      string `json:"lang"`
+	ExitCode  int    `json:"exit_code"`
+	Restarts  int    `json:"restarts"`
+	StartedAt string `json:"started_at,omitempty"`
+}
+
+// Daemon is the core process manager.
+type Daemon struct {
+	cfg       *config.Config
+	cfgPath   string
+	processes map[string]*process.Process
+	listener  net.Listener
+	mu        sync.Mutex
+	quit      chan struct{}
+}
+
+func New(cfgPath string, cfg *config.Config) *Daemon {
+	d := &Daemon{
+		cfg:       cfg,
+		cfgPath:   cfgPath,
+		processes: make(map[string]*process.Process),
+		quit:      make(chan struct{}),
+	}
+
+	// initialize process objects for all configured processes
+	for name, pcfg := range cfg.Processes {
+		d.processes[name] = process.New(name, pcfg)
+	}
+
+	return d
+}
+
+// Run starts the daemon: writes PID file, listens on unix socket, handles signals.
+func (d *Daemon) Run() error {
+	if err := EnsureDir(); err != nil {
+		return fmt.Errorf("creating ascii dir: %w", err)
+	}
+
+	// write PID file
+	if err := os.WriteFile(PIDPath(), []byte(fmt.Sprintf("%d", os.Getpid())), 0644); err != nil {
+		return fmt.Errorf("writing pid file: %w", err)
+	}
+	defer os.Remove(PIDPath())
+
+	// clean up stale socket
+	sockPath := SocketPath()
+	os.Remove(sockPath)
+
+	listener, err := net.Listen("unix", sockPath)
+	if err != nil {
+		return fmt.Errorf("listen: %w", err)
+	}
+	d.listener = listener
+	defer listener.Close()
+	defer os.Remove(sockPath)
+
+	// handle signals
+	sigs := make(chan os.Signal, 1)
+	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		<-sigs
+		d.Shutdown()
+	}()
+
+	fmt.Fprintf(os.Stderr, "ascii daemon running (pid %d, socket %s)\n", os.Getpid(), sockPath)
+
+	// accept connections
+	for {
+		conn, err := listener.Accept()
+		if err != nil {
+			select {
+			case <-d.quit:
+				return nil
+			default:
+				continue
+			}
+		}
+		go d.handleConn(conn)
+	}
+}
+
+func (d *Daemon) Shutdown() {
+	fmt.Fprintf(os.Stderr, "ascii daemon shutting down\n")
+	close(d.quit)
+
+	// stop all running processes
+	d.mu.Lock()
+	var wg sync.WaitGroup
+	for _, p := range d.processes {
+		if p.State == process.StateRunning {
+			wg.Add(1)
+			go func(p *process.Process) {
+				defer wg.Done()
+				p.Stop()
+			}(p)
+		}
+	}
+	d.mu.Unlock()
+	wg.Wait()
+
+	if d.listener != nil {
+		d.listener.Close()
+	}
+}
+
+func (d *Daemon) handleConn(conn net.Conn) {
+	decoder := json.NewDecoder(conn)
+	var req Request
+	if err := decoder.Decode(&req); err != nil {
+		if err != io.EOF {
+			writeResponse(conn, Response{OK: false, Error: "invalid request"})
+		}
+		conn.Close()
+		return
+	}
+
+	// attach is special — long-lived streaming connection
+	if req.Cmd == "attach" {
+		d.handleAttach(conn, req.Name)
+		return
+	}
+
+	defer conn.Close()
+	resp := d.handleRequest(req)
+	writeResponse(conn, resp)
+}
+
+func writeResponse(conn net.Conn, resp Response) {
+	data, _ := json.Marshal(resp)
+	conn.Write(data)
+	conn.Write([]byte("\n"))
+}
+
+func (d *Daemon) handleRequest(req Request) Response {
+	switch req.Cmd {
+	case "run":
+		return d.cmdRun(req.Name, req.Profile, req.Args)
+	case "stop":
+		return d.cmdStop(req.Name)
+	case "restart":
+		return d.cmdRestart(req.Name)
+	case "status":
+		return d.cmdStatus()
+	case "status_one":
+		return d.cmdStatusOne(req.Name)
+	case "kill_ghost":
+		return d.cmdKillGhost(req.PID)
+	case "reload":
+		return d.cmdReload()
+	default:
+		return Response{OK: false, Error: fmt.Sprintf("unknown command: %s", req.Cmd)}
+	}
+}
+
+func (d *Daemon) handleAttach(conn net.Conn, name string) {
+	defer conn.Close()
+
+	d.mu.Lock()
+	p, ok := d.processes[name]
+	d.mu.Unlock()
+	if !ok {
+		writeResponse(conn, Response{OK: false, Error: fmt.Sprintf("unknown process: %s", name)})
+		return
+	}
+
+	// send OK header so client knows we're streaming
+	writeResponse(conn, Response{OK: true, Data: map[string]string{"state": p.State.String()}})
+
+	encoder := json.NewEncoder(conn)
+
+	// send backlog
+	for _, line := range p.GetLogs() {
+		ev := LogEvent{
+			Time:   line.Time.Format("15:04:05"),
+			Stream: line.Stream,
+			Text:   line.Text,
+		}
+		if err := encoder.Encode(ev); err != nil {
+			return // client disconnected
+		}
+	}
+
+	// subscribe to new lines
+	ch := make(chan process.LogLine, 256)
+	unsub := p.Subscribe(func(line process.LogLine) {
+		select {
+		case ch <- line:
+		default:
+			// drop if channel full (slow client)
+		}
+	})
+	defer unsub()
+
+	// stream new lines until client disconnects
+	for {
+		select {
+		case line := <-ch:
+			ev := LogEvent{
+				Time:   line.Time.Format("15:04:05"),
+				Stream: line.Stream,
+				Text:   line.Text,
+			}
+			if err := encoder.Encode(ev); err != nil {
+				return
+			}
+		case <-d.quit:
+			return
+		}
+	}
+}
+
+func (d *Daemon) cmdRun(name string, profile string, extraArgs []string) Response {
+	d.mu.Lock()
+	p, ok := d.processes[name]
+	d.mu.Unlock()
+	if !ok {
+		return Response{OK: false, Error: fmt.Sprintf("unknown process: %s", name)}
+	}
+
+	// validate profile exists if specified
+	if profile != "" && profile != "--" {
+		if _, ok := p.Config.Args[profile]; !ok {
+			available := make([]string, 0, len(p.Config.Args))
+			for k := range p.Config.Args {
+				available = append(available, k)
+			}
+			if len(available) == 0 {
+				return Response{OK: false, Error: fmt.Sprintf("no arg profiles configured for %s", name)}
+			}
+			return Response{OK: false, Error: fmt.Sprintf("unknown arg profile %q for %s. Available: %v", profile, name, available)}
+		}
+	}
+
+	// resolve the run command with profile/args
+	p.RunCmd = p.Config.ResolveRunCmd(profile, extraArgs)
+
+	// ghost detection
+	ghostPID, _ := process.FindGhostPID(p.Config)
+	if ghostPID > 0 {
+		return Response{
+			OK:    false,
+			Error: fmt.Sprintf("found existing process (pid %d) that may be a prior instance of %s. Use 'ascii kill-ghost %s' or stop it manually.", ghostPID, name, name),
+			Data:  map[string]int{"ghost_pid": ghostPID},
+		}
+	}
+
+	// build
+	if err := p.Build(); err != nil {
+		return Response{OK: false, Error: err.Error()}
+	}
+
+	// start
+	if err := p.Start(); err != nil {
+		return Response{OK: false, Error: err.Error()}
+	}
+
+	return Response{OK: true, Data: map[string]int{"pid": p.PID}}
+}
+
+func (d *Daemon) cmdStop(name string) Response {
+	d.mu.Lock()
+	p, ok := d.processes[name]
+	d.mu.Unlock()
+	if !ok {
+		return Response{OK: false, Error: fmt.Sprintf("unknown process: %s", name)}
+	}
+
+	if err := p.Stop(); err != nil {
+		return Response{OK: false, Error: err.Error()}
+	}
+
+	return Response{OK: true}
+}
+
+func (d *Daemon) cmdRestart(name string) Response {
+	d.mu.Lock()
+	p, ok := d.processes[name]
+	d.mu.Unlock()
+	if !ok {
+		return Response{OK: false, Error: fmt.Sprintf("unknown process: %s", name)}
+	}
+
+	if err := p.Restart(); err != nil {
+		return Response{OK: false, Error: err.Error()}
+	}
+
+	return Response{OK: true, Data: map[string]int{"pid": p.PID}}
+}
+
+func (d *Daemon) cmdStatus() Response {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	infos := make([]ProcessInfo, 0, len(d.processes))
+	for name, p := range d.processes {
+		info := ProcessInfo{
+			Name:     name,
+			State:    p.State.String(),
+			PID:      p.PID,
+			Lang:     p.Config.Lang,
+			ExitCode: p.ExitCode,
+			Restarts: p.Restarts,
+		}
+		if !p.StartedAt.IsZero() {
+			info.StartedAt = p.StartedAt.Format("15:04:05")
+		}
+		infos = append(infos, info)
+	}
+
+	return Response{OK: true, Data: infos}
+}
+
+func (d *Daemon) cmdStatusOne(name string) Response {
+	d.mu.Lock()
+	p, ok := d.processes[name]
+	d.mu.Unlock()
+	if !ok {
+		return Response{OK: false, Error: fmt.Sprintf("unknown process: %s", name)}
+	}
+
+	info := ProcessInfo{
+		Name:     name,
+		State:    p.State.String(),
+		PID:      p.PID,
+		Lang:     p.Config.Lang,
+		ExitCode: p.ExitCode,
+		Restarts: p.Restarts,
+	}
+	if !p.StartedAt.IsZero() {
+		info.StartedAt = p.StartedAt.Format("15:04:05")
+	}
+
+	return Response{OK: true, Data: info}
+}
+
+func (d *Daemon) cmdKillGhost(pid int) Response {
+	if pid <= 0 {
+		return Response{OK: false, Error: "invalid pid"}
+	}
+	if err := process.KillPID(pid); err != nil {
+		return Response{OK: false, Error: fmt.Sprintf("failed to kill pid %d: %v", pid, err)}
+	}
+	return Response{OK: true}
+}
+
+func (d *Daemon) cmdReload() Response {
+	cfg, err := config.Load(d.cfgPath)
+	if err != nil {
+		return Response{OK: false, Error: fmt.Sprintf("reload failed: %v", err)}
+	}
+
+	d.mu.Lock()
+	d.cfg = cfg
+	// add new processes, keep existing ones
+	for name, pcfg := range cfg.Processes {
+		if _, exists := d.processes[name]; !exists {
+			d.processes[name] = process.New(name, pcfg)
+		} else {
+			// update config for existing process (only if stopped)
+			if d.processes[name].State == process.StateStopped {
+				d.processes[name].Config = pcfg
+			}
+		}
+	}
+	d.mu.Unlock()
+
+	return Response{OK: true}
+}
+
+// IsRunning checks if a daemon is already running by trying to connect to the socket.
+func IsRunning() bool {
+	conn, err := net.Dial("unix", SocketPath())
+	if err != nil {
+		return false
+	}
+	conn.Close()
+	return true
+}
+
+// SendRequest sends a request to the running daemon and returns the response.
+func SendRequest(req Request) (*Response, error) {
+	conn, err := net.Dial("unix", SocketPath())
+	if err != nil {
+		return nil, fmt.Errorf("cannot connect to daemon (is it running?): %w", err)
+	}
+	defer conn.Close()
+
+	data, _ := json.Marshal(req)
+	conn.Write(data)
+	conn.Write([]byte("\n"))
+
+	var resp Response
+	decoder := json.NewDecoder(conn)
+	if err := decoder.Decode(&resp); err != nil {
+		return nil, fmt.Errorf("reading response: %w", err)
+	}
+
+	return &resp, nil
+}
