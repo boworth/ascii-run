@@ -41,6 +41,8 @@ func main() {
 		cmdRestart(os.Args[2])
 	case "status":
 		cmdStatus()
+	case "metrics":
+		cmdMetrics()
 	case "kill-ghost":
 		requireArg(2, "process name")
 		cmdKillGhost(os.Args[2])
@@ -70,6 +72,7 @@ Usage:
   ascii stop <name>       Stop a running process
   ascii restart <name>    Restart a process
   ascii status            Show all process states
+  ascii metrics           Show daemon ingestion/store metrics
   ascii attach <name>     Open TUI to watch a running process
   ascii add <path>        Add a project to ascii.yaml
   ascii list              List configured processes
@@ -262,6 +265,22 @@ func cmdStatus() {
 		}
 		fmt.Printf("%-20s %-10s %-8s %-6s %-10s\n", info.Name, info.State, pid, info.Lang, started)
 	}
+}
+
+func cmdMetrics() {
+	if !daemon.IsRunning() {
+		fmt.Println("daemon is not running")
+		return
+	}
+
+	resp := sendCmd(daemon.Request{Cmd: "metrics"})
+	if !resp.OK {
+		fmt.Fprintf(os.Stderr, "error: %s\n", resp.Error)
+		os.Exit(1)
+	}
+
+	b, _ := json.MarshalIndent(resp.Data, "", "  ")
+	fmt.Println(string(b))
 }
 
 func cmdKillGhost(name string) {

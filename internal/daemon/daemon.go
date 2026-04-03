@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -104,8 +105,13 @@ type Daemon struct {
 	grpcServer *asciigrpc.Server
 	ingestor   *store.Worker
 	dbSink     *store.DuckDBSink
-	mu         sync.Mutex
-	quit       chan struct{}
+
+	routeReceived atomic.Int64
+	routeRouted   atomic.Int64
+	routeUnknown  atomic.Int64
+
+	mu   sync.Mutex
+	quit chan struct{}
 }
 
 func New(cfgPath string, cfg *config.Config) *Daemon {
@@ -130,6 +136,7 @@ func New(cfgPath string, cfg *config.Config) *Daemon {
 // RouteLog receives a structured log entry from the gRPC server and routes it
 // to the correct process by explicit process name first, then PID fallback.
 func (d *Daemon) RouteLog(pid int, processName string, entry *pb.LogEntry) {
+	d.routeReceived.Add(1)
 	d.mu.Lock()
 	var target *process.Process
 	var runID string
@@ -154,6 +161,7 @@ func (d *Daemon) RouteLog(pid int, processName string, entry *pb.LogEntry) {
 	d.mu.Unlock()
 
 	if target == nil {
+		d.routeUnknown.Add(1)
 		return // unknown sender, drop
 	}
 
@@ -198,6 +206,7 @@ func (d *Daemon) RouteLog(pid int, processName string, entry *pb.LogEntry) {
 	}
 
 	target.AppendStructured(line)
+	d.routeRouted.Add(1)
 
 	if d.ingestor != nil {
 		d.ingestor.Ingest(store.Input{
@@ -376,6 +385,8 @@ func (d *Daemon) handleRequest(req Request) Response {
 		return d.cmdKillGhost(req.PID)
 	case "reload":
 		return d.cmdReload()
+	case "metrics":
+		return d.cmdMetrics()
 	default:
 		return Response{OK: false, Error: fmt.Sprintf("unknown command: %s", req.Cmd)}
 	}
@@ -645,6 +656,25 @@ func (d *Daemon) cmdReload() Response {
 	d.mu.Unlock()
 
 	return Response{OK: true}
+}
+
+func (d *Daemon) cmdMetrics() Response {
+	metrics := map[string]interface{}{
+		"route": map[string]int64{
+			"received": d.routeReceived.Load(),
+			"routed":   d.routeRouted.Load(),
+			"unknown":  d.routeUnknown.Load(),
+		},
+	}
+
+	if d.ingestor != nil {
+		metrics["worker"] = d.ingestor.Stats()
+	}
+	if d.dbSink != nil {
+		metrics["duckdb"] = d.dbSink.Stats()
+	}
+
+	return Response{OK: true, Data: metrics}
 }
 
 func logLineToEvent(line process.LogLine) LogEvent {

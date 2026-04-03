@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"time"
 
 	_ "github.com/marcboeker/go-duckdb"
@@ -15,6 +16,37 @@ const duckdbDriverName = "duckdb"
 
 type DuckDBSink struct {
 	db *sql.DB
+
+	beginRuns    atomic.Int64
+	endRuns      atomic.Int64
+	flushBatches atomic.Int64
+	flushEvents  atomic.Int64
+	flushDedup   atomic.Int64
+	errors       atomic.Int64
+}
+
+// SinkStats exposes write-path observability for the embedded store.
+type SinkStats struct {
+	BeginRuns    int64
+	EndRuns      int64
+	FlushBatches int64
+	FlushEvents  int64
+	FlushDedup   int64
+	Errors       int64
+}
+
+func (s *DuckDBSink) Stats() SinkStats {
+	if s == nil {
+		return SinkStats{}
+	}
+	return SinkStats{
+		BeginRuns:    s.beginRuns.Load(),
+		EndRuns:      s.endRuns.Load(),
+		FlushBatches: s.flushBatches.Load(),
+		FlushEvents:  s.flushEvents.Load(),
+		FlushDedup:   s.flushDedup.Load(),
+		Errors:       s.errors.Load(),
+	}
 }
 
 type DuckDBConfig struct {
@@ -54,6 +86,7 @@ func (s *DuckDBSink) Close() error {
 
 func (s *DuckDBSink) BeginRun(ctx context.Context, run RunMeta) error {
 	if run.RunID == "" || run.ProcessName == "" {
+		s.errors.Add(1)
 		return fmt.Errorf("run metadata incomplete")
 	}
 	if run.StartedAt.IsZero() {
@@ -62,6 +95,7 @@ func (s *DuckDBSink) BeginRun(ctx context.Context, run RunMeta) error {
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
+		s.errors.Add(1)
 		return err
 	}
 	defer tx.Rollback()
@@ -85,9 +119,15 @@ func (s *DuckDBSink) BeginRun(ctx context.Context, run RunMeta) error {
 	}
 
 	if err := tx.Commit(); err != nil {
+		s.errors.Add(1)
 		return err
 	}
-	return s.analyze(ctx)
+	s.beginRuns.Add(1)
+	if err := s.analyze(ctx); err != nil {
+		s.errors.Add(1)
+		return err
+	}
+	return nil
 }
 
 func (s *DuckDBSink) EndRun(ctx context.Context, run RunMeta) error {
@@ -102,7 +142,12 @@ func (s *DuckDBSink) EndRun(ctx context.Context, run RunMeta) error {
 		SET ended_at = ?, status = ?
 		WHERE run_id = ?
 	`, run.EndedAt, statusOrDefault(run.Status, "stopped"), run.RunID)
-	return err
+	if err != nil {
+		s.errors.Add(1)
+		return err
+	}
+	s.endRuns.Add(1)
+	return nil
 }
 
 func (s *DuckDBSink) Flush(ctx context.Context, b Batch) error {
@@ -112,6 +157,7 @@ func (s *DuckDBSink) Flush(ctx context.Context, b Batch) error {
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
+		s.errors.Add(1)
 		return err
 	}
 	defer tx.Rollback()
@@ -176,7 +222,14 @@ func (s *DuckDBSink) Flush(ctx context.Context, b Batch) error {
 		}
 	}
 
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		s.errors.Add(1)
+		return err
+	}
+	s.flushBatches.Add(1)
+	s.flushEvents.Add(int64(len(b.Events)))
+	s.flushDedup.Add(int64(len(b.DedupUpserts)))
+	return nil
 }
 
 func (s *DuckDBSink) migrate(ctx context.Context) error {

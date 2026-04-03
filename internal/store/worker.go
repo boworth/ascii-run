@@ -27,10 +27,11 @@ type Config struct {
 }
 
 type Stats struct {
-	Received int64
-	Dropped  int64
-	Flushed  int64
-	Errors   int64
+	Received   int64
+	Dropped    int64
+	Flushed    int64
+	Errors     int64
+	QueueDepth int
 }
 
 type Worker struct {
@@ -132,10 +133,11 @@ func (w *Worker) EndRun(run RunMeta) error {
 
 func (w *Worker) Stats() Stats {
 	return Stats{
-		Received: w.received.Load(),
-		Dropped:  w.dropped.Load(),
-		Flushed:  w.flushed.Load(),
-		Errors:   w.errors.Load(),
+		Received:   w.received.Load(),
+		Dropped:    w.dropped.Load(),
+		Flushed:    w.flushed.Load(),
+		Errors:     w.errors.Load(),
+		QueueDepth: len(w.ch),
 	}
 }
 
