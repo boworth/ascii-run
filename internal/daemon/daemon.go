@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -58,7 +59,8 @@ type Request struct {
 	Profile string   `json:"profile,omitempty"` // arg profile name
 	Args    []string `json:"args,omitempty"`    // raw pass-through args
 	// for kill_ghost
-	PID int `json:"pid,omitempty"`
+	PID   int  `json:"pid,omitempty"`
+	Debug bool `json:"debug,omitempty"` // launch under Delve
 }
 
 // Response is the daemon's reply.
@@ -175,6 +177,8 @@ func (d *Daemon) RouteLog(pid int, processName string, entry *pb.LogEntry) {
 		entryType = process.EntryDump
 	case pb.EntryType_PROFILE:
 		entryType = process.EntryProfile
+	case pb.EntryType_TRACE:
+		entryType = process.EntryTrace
 	}
 
 	fields := make(map[string]string, len(entry.Fields))
@@ -374,7 +378,7 @@ func writeResponse(conn net.Conn, resp Response) {
 func (d *Daemon) handleRequest(req Request) Response {
 	switch req.Cmd {
 	case "run":
-		return d.cmdRun(req.Name, req.Profile, req.Args)
+		return d.cmdRun(req.Name, req.Profile, req.Args, req.Debug)
 	case "stop":
 		return d.cmdStop(req.Name)
 	case "restart":
@@ -389,6 +393,19 @@ func (d *Daemon) handleRequest(req Request) Response {
 		return d.cmdReload()
 	case "metrics":
 		return d.cmdMetrics()
+	case "trace_set":
+		if len(req.Args) == 0 {
+			return Response{OK: false, Error: "missing function name"}
+		}
+		return d.cmdTraceSet(req.Name, req.Args[0])
+	case "trace_list":
+		return d.cmdTraceList(req.Name)
+	case "trace_clear":
+		id := "all"
+		if len(req.Args) > 0 {
+			id = req.Args[0]
+		}
+		return d.cmdTraceClear(req.Name, id)
 	default:
 		return Response{OK: false, Error: fmt.Sprintf("unknown command: %s", req.Cmd)}
 	}
@@ -439,7 +456,7 @@ func (d *Daemon) handleAttach(conn net.Conn, name string) {
 	}
 }
 
-func (d *Daemon) cmdRun(name string, profile string, extraArgs []string) Response {
+func (d *Daemon) cmdRun(name string, profile string, extraArgs []string, debug bool) Response {
 	d.mu.Lock()
 	p, ok := d.processes[name]
 	d.mu.Unlock()
@@ -480,8 +497,14 @@ func (d *Daemon) cmdRun(name string, profile string, extraArgs []string) Respons
 	}
 
 	// start
-	if err := p.Start(); err != nil {
-		return Response{OK: false, Error: err.Error()}
+	var startErr error
+	if debug {
+		startErr = p.StartDebug()
+	} else {
+		startErr = p.Start()
+	}
+	if startErr != nil {
+		return Response{OK: false, Error: startErr.Error()}
 	}
 
 	runID := newRunID(name)
@@ -679,6 +702,86 @@ func (d *Daemon) cmdMetrics() Response {
 	return Response{OK: true, Data: metrics}
 }
 
+func (d *Daemon) cmdTraceSet(name, funcName string) Response {
+	d.mu.Lock()
+	p, ok := d.processes[name]
+	d.mu.Unlock()
+	if !ok {
+		return Response{OK: false, Error: fmt.Sprintf("unknown process: %s", name)}
+	}
+	if !p.DebugMode {
+		return Response{OK: false, Error: fmt.Sprintf("process %s is not in debug mode (use: ascii run --debug %s)", name, name)}
+	}
+	dc := p.DelveClient()
+	if dc == nil {
+		return Response{OK: false, Error: "delve client not available"}
+	}
+	tp, err := dc.SetTracepoint(funcName)
+	if err != nil {
+		return Response{OK: false, Error: err.Error()}
+	}
+	return Response{OK: true, Data: map[string]interface{}{"id": tp.ID, "func": tp.FuncName}}
+}
+
+func (d *Daemon) cmdTraceList(name string) Response {
+	d.mu.Lock()
+	p, ok := d.processes[name]
+	d.mu.Unlock()
+	if !ok {
+		return Response{OK: false, Error: fmt.Sprintf("unknown process: %s", name)}
+	}
+	if !p.DebugMode {
+		return Response{OK: false, Error: fmt.Sprintf("process %s is not in debug mode", name)}
+	}
+	dc := p.DelveClient()
+	if dc == nil {
+		return Response{OK: false, Error: "delve client not available"}
+	}
+	tps, err := dc.ListTracepoints()
+	if err != nil {
+		return Response{OK: false, Error: err.Error()}
+	}
+	var list []map[string]interface{}
+	for _, tp := range tps {
+		list = append(list, map[string]interface{}{
+			"id":        tp.ID,
+			"func":      tp.FuncName,
+			"hit_count": tp.HitCount,
+		})
+	}
+	return Response{OK: true, Data: list}
+}
+
+func (d *Daemon) cmdTraceClear(name, idStr string) Response {
+	d.mu.Lock()
+	p, ok := d.processes[name]
+	d.mu.Unlock()
+	if !ok {
+		return Response{OK: false, Error: fmt.Sprintf("unknown process: %s", name)}
+	}
+	if !p.DebugMode {
+		return Response{OK: false, Error: fmt.Sprintf("process %s is not in debug mode", name)}
+	}
+	dc := p.DelveClient()
+	if dc == nil {
+		return Response{OK: false, Error: "delve client not available"}
+	}
+
+	id := -1 // clear all
+	if idStr != "all" {
+		var err error
+		id, err = strconv.Atoi(idStr)
+		if err != nil {
+			return Response{OK: false, Error: fmt.Sprintf("invalid tracepoint id: %s", idStr)}
+		}
+	}
+
+	if err := dc.ClearTracepoint(id); err != nil {
+		return Response{OK: false, Error: err.Error()}
+	}
+	return Response{OK: true}
+}
+
 func logLineToEvent(line process.LogLine) LogEvent {
 	ev := LogEvent{
 		Time:       line.Time.Format("15:04:05"),
@@ -699,6 +802,8 @@ func logLineToEvent(line process.LogLine) LogEvent {
 		ev.EntryType = "dump"
 	case process.EntryProfile:
 		ev.EntryType = "profile"
+	case process.EntryTrace:
+		ev.EntryType = "trace"
 	default:
 		ev.EntryType = "standard"
 	}

@@ -18,6 +18,7 @@ enum EntryType {
   ASCII    = 1;
   DUMP     = 2;
   PROFILE  = 3;
+  TRACE    = 4;
 }
 
 message Field {

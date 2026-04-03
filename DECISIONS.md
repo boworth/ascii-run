@@ -44,6 +44,23 @@ What the developer imports and calls in their code.
 - Whether to support nested profiles (profile within a profile)
 - Memory measurement granularity — full ReadMemStats is ~1µs, may want lighter approach
 
+### 9. Delve Trace Integration (debugger)
+
+**DECIDED:**
+- `ascii run --debug <name>` launches the process under Delve (`dlv exec --headless`).
+- Daemon connects to Delve's JSON-RPC API over a unix socket (`~/.ascii/delve-<name>.sock`).
+- `ascii trace set/list/clear` manages tracepoints on functions — captures args and return values without stopping execution.
+- Trace events flow into the existing log pipeline as `TRACE` entry type (visible in TUI, stored in DuckDB).
+- No Delve Go dependency — raw JSON-RPC over socket. Keeps ascii binary lean.
+- Debug mode requires a direct binary path in `run` config, not `make run`.
+- Scope: trace only. No breakpoints, stepping, or other debugger features yet.
+- Go-only. Other languages will use their own debuggers behind the same interface later.
+
+**OPEN:**
+- Per-language debugger adapters (debugpy for Python, V8 inspector for TS)
+- Whether to support conditional tracepoints
+- MCP tool design for trace queries
+
 ### 2. Transport
 How log entries get from the user's process to the harness.
 

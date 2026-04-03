@@ -32,8 +32,9 @@ func main() {
 	case "run":
 		requireArg(2, "process name")
 		ensureDaemon()
-		name, profile, extra := parseRunArgs(os.Args[2:])
-		cmdRun(name, profile, extra)
+		debug, filtered := extractFlag(os.Args[2:], "--debug")
+		name, profile, extra := parseRunArgs(filtered)
+		cmdRun(name, profile, extra, debug)
 	case "stop":
 		requireArg(2, "process name")
 		cmdStop(os.Args[2])
@@ -61,6 +62,30 @@ func main() {
 		cmdAttach(os.Args[2])
 	case "mcp":
 		cmdMCP()
+	case "trace":
+		if len(os.Args) < 3 {
+			fmt.Fprintf(os.Stderr, "usage: ascii trace <set|list|clear> <process> [func|id]\n")
+			os.Exit(1)
+		}
+		switch os.Args[2] {
+		case "set":
+			requireArg(3, "process name")
+			requireArg(4, "function name")
+			cmdTraceSet(os.Args[3], os.Args[4])
+		case "list":
+			requireArg(3, "process name")
+			cmdTraceList(os.Args[3])
+		case "clear":
+			requireArg(3, "process name")
+			id := "all"
+			if len(os.Args) > 4 {
+				id = os.Args[4]
+			}
+			cmdTraceClear(os.Args[3], id)
+		default:
+			fmt.Fprintf(os.Stderr, "unknown trace subcommand: %s\n", os.Args[2])
+			os.Exit(1)
+		}
 	default:
 		fmt.Fprintf(os.Stderr, "unknown command: %s\n", cmd)
 		printUsage()
@@ -72,7 +97,7 @@ func printUsage() {
 	fmt.Fprintf(os.Stderr, `ascii — process manager for dev workflows
 
 Usage:
-  ascii run <name> [profile] [-- args...]  Build and start a process
+  ascii run [--debug] <name> [profile] [-- args...]  Build and start a process
   ascii stop <name>       Stop a running process
   ascii restart <name>    Restart a process
   ascii status            Show all process states
@@ -82,6 +107,9 @@ Usage:
   ascii add <path>        Add a project to ascii.yaml
   ascii list              List configured processes
   ascii kill-ghost <name> Kill a ghost process from a prior run
+  ascii trace set <name> <func>  Set a tracepoint on a function (debug mode)
+  ascii trace list <name>       List active tracepoints
+  ascii trace clear <name> [id] Clear tracepoints (all or by id)
   ascii daemon            Start the daemon (usually auto-started)
 `)
 }
@@ -197,8 +225,21 @@ func parseRunArgs(args []string) (name, profile string, extra []string) {
 	return
 }
 
-func cmdRun(name, profile string, extraArgs []string) {
-	resp := sendCmd(daemon.Request{Cmd: "run", Name: name, Profile: profile, Args: extraArgs})
+func extractFlag(args []string, flag string) (bool, []string) {
+	found := false
+	var out []string
+	for _, a := range args {
+		if a == flag {
+			found = true
+		} else {
+			out = append(out, a)
+		}
+	}
+	return found, out
+}
+
+func cmdRun(name, profile string, extraArgs []string, debug bool) {
+	resp := sendCmd(daemon.Request{Cmd: "run", Name: name, Profile: profile, Args: extraArgs, Debug: debug})
 	if !resp.OK {
 		fmt.Fprintf(os.Stderr, "error: %s\n", resp.Error)
 		// check for ghost process
@@ -212,6 +253,49 @@ func cmdRun(name, profile string, extraArgs []string) {
 	}
 	if data, ok := resp.Data.(map[string]interface{}); ok {
 		fmt.Printf("%s started (pid %v)\n", name, data["pid"])
+	}
+}
+
+func cmdTraceSet(name, funcName string) {
+	resp := sendCmd(daemon.Request{Cmd: "trace_set", Name: name, Args: []string{funcName}})
+	if !resp.OK {
+		fmt.Fprintf(os.Stderr, "error: %s\n", resp.Error)
+		os.Exit(1)
+	}
+	if data, ok := resp.Data.(map[string]interface{}); ok {
+		fmt.Printf("tracepoint set: id=%v func=%v\n", data["id"], data["func"])
+	}
+}
+
+func cmdTraceList(name string) {
+	resp := sendCmd(daemon.Request{Cmd: "trace_list", Name: name})
+	if !resp.OK {
+		fmt.Fprintf(os.Stderr, "error: %s\n", resp.Error)
+		os.Exit(1)
+	}
+	if data, ok := resp.Data.([]interface{}); ok {
+		if len(data) == 0 {
+			fmt.Println("no active tracepoints")
+			return
+		}
+		for _, item := range data {
+			if tp, ok := item.(map[string]interface{}); ok {
+				fmt.Printf("  id=%-4v func=%-40v hits=%v\n", tp["id"], tp["func"], tp["hit_count"])
+			}
+		}
+	}
+}
+
+func cmdTraceClear(name, id string) {
+	resp := sendCmd(daemon.Request{Cmd: "trace_clear", Name: name, Args: []string{id}})
+	if !resp.OK {
+		fmt.Fprintf(os.Stderr, "error: %s\n", resp.Error)
+		os.Exit(1)
+	}
+	if id == "all" {
+		fmt.Println("all tracepoints cleared")
+	} else {
+		fmt.Printf("tracepoint %s cleared\n", id)
 	}
 }
 

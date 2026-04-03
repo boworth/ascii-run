@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/bo/ascii/internal/config"
+	"github.com/bo/ascii/internal/delve"
 )
 
 type State int
@@ -53,6 +54,7 @@ const (
 	EntryASCII              // pre-formatted display block
 	EntryDump               // backend-only trace data
 	EntryProfile            // aggregated profiler stats
+	EntryTrace              // delve tracepoint capture
 )
 
 // LogLine represents a single log entry, either raw (captured from stdout/stderr)
@@ -94,6 +96,10 @@ type Process struct {
 	// stdout/stderr fallback log file — only opened when needed
 	rawLogFile *os.File
 	rawLogPath string
+
+	// debug mode (Delve)
+	DebugMode   bool
+	delveClient *delve.Client
 }
 
 func New(name string, cfg *config.ProcessConfig) *Process {
@@ -295,6 +301,129 @@ func (p *Process) Start() error {
 	return nil
 }
 
+// StartDebug launches the process under Delve in headless mode for tracing.
+// The run command must resolve to a direct binary path, not a shell/make command.
+func (p *Process) StartDebug() error {
+	p.mu.Lock()
+	if p.State == StateRunning {
+		p.mu.Unlock()
+		return fmt.Errorf("process %s is already running", p.Name)
+	}
+	p.mu.Unlock()
+
+	if p.Config.Lang != "go" {
+		return fmt.Errorf("debug mode only supports Go processes (lang: %s)", p.Config.Lang)
+	}
+
+	binaryPath, args := p.resolveDebugBinary()
+	if binaryPath == "" {
+		return fmt.Errorf("debug mode requires a direct binary path, not a shell/make command; set 'run' to a binary path in ascii.yaml")
+	}
+
+	// make binary path absolute relative to project dir
+	if !filepath.IsAbs(binaryPath) {
+		binaryPath = filepath.Join(p.Config.Path, binaryPath)
+	}
+
+	if _, err := os.Stat(binaryPath); err != nil {
+		return fmt.Errorf("binary not found at %s (did you run build first?): %w", binaryPath, err)
+	}
+
+	env := p.buildEnv()
+	env = append(env, "ASCII_PROCESS_NAME="+p.Name)
+
+	client, err := delve.StartSession(p.Name, binaryPath, args, p.Config.Path, env)
+	if err != nil {
+		return fmt.Errorf("debug start failed: %w", err)
+	}
+
+	p.mu.Lock()
+	p.delveClient = client
+	p.DebugMode = true
+	p.PID = client.TargetPID()
+	p.State = StateRunning
+	p.StartedAt = time.Now()
+	p.ExitCode = -1
+	p.waitDone = make(chan struct{})
+	p.mu.Unlock()
+
+	p.appendLog("system", fmt.Sprintf("started in debug mode (pid %d, dlv pid %d)", p.PID, client.DlvCmd().Process.Pid))
+
+	// wire trace callback
+	client.OnTrace(func(ev delve.TraceEvent) {
+		fields := make(map[string]string)
+		for _, arg := range ev.Args {
+			fields["arg."+arg.Name] = arg.Value
+		}
+		for _, ret := range ev.ReturnVals {
+			fields["ret."+ret.Name] = ret.Value
+		}
+		fields["goroutine"] = fmt.Sprintf("%d", ev.GoroutineID)
+		fields["hit_count"] = fmt.Sprintf("%d", ev.HitCount)
+
+		line := LogLine{
+			Time:       ev.Time,
+			Text:       fmt.Sprintf("trace: %s", ev.FuncName),
+			Level:      "debug",
+			Component:  "delve",
+			Fields:     fields,
+			SourceFunc: ev.FuncName,
+			Type:       EntryTrace,
+			Structured: true,
+		}
+		p.AppendStructured(line)
+	})
+
+	// run event loop in background
+	go func() {
+		defer func() {
+			p.mu.Lock()
+			if p.State == StateRunning {
+				p.State = StateStopped
+				p.StoppedAt = time.Now()
+			}
+			close(p.waitDone)
+			p.mu.Unlock()
+		}()
+
+		if err := client.RunEventLoop(); err != nil {
+			p.appendLog("system", fmt.Sprintf("delve session ended: %v", err))
+		} else {
+			p.appendLog("system", "process exited (debug mode)")
+		}
+	}()
+
+	return nil
+}
+
+// resolveDebugBinary extracts the binary path and args from the run command.
+// Returns empty string if the command can't be resolved to a direct binary.
+func (p *Process) resolveDebugBinary() (string, []string) {
+	runCmd := p.RunCmd
+	if runCmd == "" {
+		runCmd = p.Config.Run
+	}
+
+	// skip make commands — can't pass to Delve
+	if strings.HasPrefix(runCmd, "make ") {
+		return "", nil
+	}
+
+	parts := strings.Fields(runCmd)
+	if len(parts) == 0 {
+		return "", nil
+	}
+
+	return parts[0], parts[1:]
+}
+
+// DelveClient returns the Delve client, or nil if not in debug mode.
+func (p *Process) DelveClient() *delve.Client {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.delveClient
+}
+
 // captureStream reads stdout/stderr and discards it.
 // The structured logger (gRPC) is the only path to the TUI ring buffer.
 // If the process writes to stdout/stderr directly (e.g. panic, third-party lib),
@@ -393,7 +522,25 @@ func (p *Process) Stop() error {
 	cmd := p.cmd
 	done := p.waitDone
 	timeout := p.Config.StopTimeout
+	debugMode := p.DebugMode
+	dc := p.delveClient
 	p.mu.Unlock()
+
+	if debugMode && dc != nil {
+		p.appendLog("system", "stopping (delve detach)")
+		dc.Close()
+		p.mu.Lock()
+		p.delveClient = nil
+		p.DebugMode = false
+		p.mu.Unlock()
+		if done != nil {
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+			}
+		}
+		return nil
+	}
 
 	p.appendLog("system", "stopping (SIGTERM)")
 	if done == nil {
