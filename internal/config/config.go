@@ -13,16 +13,16 @@ import (
 const ConfigFileName = "ascii.yaml"
 
 type ProcessConfig struct {
-	Path           string                `yaml:"path"`
-	Lang           string                `yaml:"lang"`
-	Build          string                `yaml:"build"`
-	Run            string                `yaml:"run"`
-	Args           map[string][]string   `yaml:"args"`
-	Restart        bool                  `yaml:"restart"`
-	RestartMax     int                   `yaml:"restart_max"`
-	RestartBackoff time.Duration         `yaml:"restart_backoff"`
-	StopTimeout    time.Duration         `yaml:"stop_timeout"`
-	Env            map[string]string     `yaml:"env"`
+	Path           string              `yaml:"path"`
+	Lang           string              `yaml:"lang"`
+	Build          string              `yaml:"build"`
+	Run            string              `yaml:"run"`
+	Args           map[string][]string `yaml:"args"`
+	Restart        bool                `yaml:"restart"`
+	RestartMax     int                 `yaml:"restart_max"`
+	RestartBackoff time.Duration       `yaml:"restart_backoff"`
+	StopTimeout    time.Duration       `yaml:"stop_timeout"`
+	Env            map[string]string   `yaml:"env"`
 }
 
 // ResolveRunCmd returns the full run command with args applied.
@@ -100,18 +100,7 @@ func Load(path string) (*Config, error) {
 
 	// apply defaults
 	for name, proc := range cfg.Processes {
-		if proc.StopTimeout == 0 {
-			proc.StopTimeout = 120 * time.Second
-		}
-		if proc.RestartBackoff == 0 {
-			proc.RestartBackoff = 5 * time.Second
-		}
-		if proc.Build == "" {
-			proc.Build = "make build"
-		}
-		if proc.Run == "" {
-			proc.Run = "make run"
-		}
+		applyDefaults(proc)
 		if proc.Path == "" {
 			return nil, fmt.Errorf("process %q: path is required", name)
 		}
@@ -159,7 +148,13 @@ func (c *Config) AddProcess(name string, proc *ProcessConfig) error {
 		proc.Lang = detectLang(proc.Path)
 	}
 
-	// apply defaults
+	applyDefaults(proc)
+
+	c.Processes[name] = proc
+	return nil
+}
+
+func applyDefaults(proc *ProcessConfig) {
 	if proc.StopTimeout == 0 {
 		proc.StopTimeout = 120 * time.Second
 	}
@@ -172,9 +167,6 @@ func (c *Config) AddProcess(name string, proc *ProcessConfig) error {
 	if proc.Run == "" {
 		proc.Run = "make run"
 	}
-
-	c.Processes[name] = proc
-	return nil
 }
 
 func detectLang(path string) string {

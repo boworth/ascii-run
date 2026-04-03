@@ -644,14 +644,24 @@ function startStreamMode() {
         if (!line.trim()) continue
         try {
           const ev = JSON.parse(line)
-          // daemon sends LogEvent: {time, stream, text}
-          // convert to LogEntry
+
+          // hide backend-only dump events by default
+          if (ev.entry_type === 'dump') {
+            continue
+          }
+
+          const level = mapEventLevel(ev)
+          const component = (ev.component || ev.stream || 'unknown') as string
           const entry: LogEntry = {
             id: Date.now() + Math.random(),
-            level: streamToLevel(ev.stream),
-            component: ev.stream,
-            message: ev.text,
+            level,
+            component,
+            message: ev.text || '',
             timestamp: Date.now(),
+            fields: ev.fields,
+            file: ev.source_file,
+            line: ev.source_line,
+            func: ev.source_func,
           }
           addEntry(entry)
         } catch {
@@ -665,7 +675,20 @@ function startStreamMode() {
   pump().catch(() => {})
 }
 
-function streamToLevel(stream: string): LogEntry['level'] {
+function mapEventLevel(ev: any): LogEntry['level'] {
+  if (ev.entry_type === 'ascii') return 'ASCII'
+
+  if (ev.level) {
+    const upper = String(ev.level).toUpperCase()
+    if (upper === 'DEBUG' || upper === 'INFO' || upper === 'WARN' || upper === 'ERROR') {
+      return upper as LogEntry['level']
+    }
+  }
+
+  return streamToLevel(ev.stream)
+}
+
+function streamToLevel(stream: string | undefined): LogEntry['level'] {
   switch (stream) {
     case 'stderr': return 'ERROR'
     case 'build': return 'WARN'

@@ -3,6 +3,7 @@ package process
 import (
 	"bufio"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -25,6 +26,8 @@ const (
 	StateStopping
 )
 
+const maxLogLines = 1500
+
 func (s State) String() string {
 	switch s {
 	case StateStopped:
@@ -42,29 +45,54 @@ func (s State) String() string {
 	}
 }
 
-// LogLine is a raw captured line from stdout/stderr before it goes through the logger.
+// EntryType distinguishes standard log lines from special display types.
+type EntryType int
+
+const (
+	EntryStandard EntryType = iota
+	EntryASCII              // pre-formatted display block
+	EntryDump               // backend-only trace data
+)
+
+// LogLine represents a single log entry, either raw (captured from stdout/stderr)
+// or structured (received via gRPC from the logger client).
 type LogLine struct {
-	Time   time.Time
-	Stream string // "stdout" or "stderr"
-	Text   string
+	Time       time.Time
+	Stream     string            // "stdout", "stderr", "system", "build" (raw capture)
+	Text       string            // raw text or message
+	Level      string            // "debug", "info", "warn", "error" (empty for raw)
+	Component  string            // auto-detected package name (empty for raw)
+	Fields     map[string]string // structured key-value pairs
+	SourceFile string
+	SourceLine int
+	SourceFunc string
+	Type       EntryType
+	Structured bool // true when entry came via gRPC, false for raw stdout/stderr capture
 }
 
 type Process struct {
-	Name   string
-	Config *config.ProcessConfig
-	RunCmd string // resolved run command (with profile/args applied)
-	State  State
-	PID    int
-	ExitCode int
+	Name      string
+	Config    *config.ProcessConfig
+	RunCmd    string // resolved run command (with profile/args applied)
+	State     State
+	PID       int
+	ExitCode  int
 	StartedAt time.Time
 	StoppedAt time.Time
 	Restarts  int
 
 	cmd         *exec.Cmd
+	waitDone    chan struct{}
 	mu          sync.Mutex
-	logBuf      []LogLine                  // ring buffer of recent output
-	subscribers map[uint64]func(LogLine)   // attach clients
+	logBuf      []LogLine                // fixed-size ring storage
+	logHead     int                      // oldest entry index in logBuf
+	logCount    int                      // number of valid entries in logBuf
+	subscribers map[uint64]func(LogLine) // attach clients
 	subID       uint64
+
+	// stdout/stderr fallback log file — only opened when needed
+	rawLogFile *os.File
+	rawLogPath string
 }
 
 func New(name string, cfg *config.ProcessConfig) *Process {
@@ -72,7 +100,7 @@ func New(name string, cfg *config.ProcessConfig) *Process {
 		Name:        name,
 		Config:      cfg,
 		State:       StateStopped,
-		logBuf:      make([]LogLine, 0, 1500),
+		logBuf:      make([]LogLine, maxLogLines),
 		subscribers: make(map[uint64]func(LogLine)),
 	}
 }
@@ -101,25 +129,41 @@ func (p *Process) SwapLogCallback(fn func(LogLine)) func(LogLine) {
 func (p *Process) GetLogs() []LogLine {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	out := make([]LogLine, len(p.logBuf))
-	copy(out, p.logBuf)
+
+	out := make([]LogLine, p.logCount)
+	for i := 0; i < p.logCount; i++ {
+		idx := (p.logHead + i) % maxLogLines
+		out[i] = p.logBuf[idx]
+	}
 	return out
 }
 
+// AppendStructured adds a structured log entry from the gRPC logger client.
+func (p *Process) AppendStructured(line LogLine) {
+	line.Structured = true
+	p.appendLine(line)
+}
+
 func (p *Process) appendLog(stream, text string) {
-	line := LogLine{Time: time.Now(), Stream: stream, Text: text}
+	p.appendLine(LogLine{Time: time.Now(), Stream: stream, Text: text})
+}
+
+func (p *Process) appendLine(line LogLine) {
 	p.mu.Lock()
-	if len(p.logBuf) >= 1500 {
-		p.logBuf = p.logBuf[1:]
+	if p.logCount < maxLogLines {
+		idx := (p.logHead + p.logCount) % maxLogLines
+		p.logBuf[idx] = line
+		p.logCount++
+	} else {
+		p.logBuf[p.logHead] = line
+		p.logHead = (p.logHead + 1) % maxLogLines
 	}
-	p.logBuf = append(p.logBuf, line)
-	// snapshot subscribers under lock
+
 	subs := make([]func(LogLine), 0, len(p.subscribers))
 	for _, fn := range p.subscribers {
 		subs = append(subs, fn)
 	}
 	p.mu.Unlock()
-	// notify outside lock
 	for _, fn := range subs {
 		fn(line)
 	}
@@ -130,7 +174,8 @@ func (p *Process) appendLog(stream, text string) {
 func (p *Process) Build() error {
 	p.mu.Lock()
 	p.State = StateBuilding
-	p.logBuf = make([]LogLine, 0, 1500)
+	p.logHead = 0
+	p.logCount = 0
 	p.ExitCode = -1
 	p.PID = 0
 	p.Restarts = 0
@@ -142,12 +187,42 @@ func (p *Process) Build() error {
 	cmd.Dir = p.Config.Path
 	cmd.Env = p.buildEnv()
 
-	output, err := cmd.CombinedOutput()
-	if len(output) > 0 {
-		for _, line := range strings.Split(strings.TrimRight(string(output), "\n"), "\n") {
-			p.appendLog("build", line)
-		}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		p.mu.Lock()
+		p.State = StateStopped
+		p.mu.Unlock()
+		return fmt.Errorf("build stdout pipe: %w", err)
 	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		p.mu.Lock()
+		p.State = StateStopped
+		p.mu.Unlock()
+		return fmt.Errorf("build stderr pipe: %w", err)
+	}
+
+	if err := cmd.Start(); err != nil {
+		p.mu.Lock()
+		p.State = StateStopped
+		p.mu.Unlock()
+		p.appendLog("system", fmt.Sprintf("build failed: %v", err))
+		return fmt.Errorf("build start failed: %w", err)
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		p.captureCmdOutput("build", stdout)
+	}()
+	go func() {
+		defer wg.Done()
+		p.captureCmdOutput("build", stderr)
+	}()
+
+	err = cmd.Wait()
+	wg.Wait()
 
 	if err != nil {
 		p.mu.Lock()
@@ -176,7 +251,9 @@ func (p *Process) Start() error {
 	}
 	cmd := exec.Command("sh", "-c", runCmd)
 	cmd.Dir = p.Config.Path
-	cmd.Env = p.buildEnv()
+	env := p.buildEnv()
+	env = append(env, "ASCII_PROCESS_NAME="+p.Name)
+	cmd.Env = env
 	// detach from terminal — process group leader
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
@@ -198,6 +275,7 @@ func (p *Process) Start() error {
 
 	p.mu.Lock()
 	p.cmd = cmd
+	p.waitDone = make(chan struct{})
 	p.PID = cmd.Process.Pid
 	p.State = StateRunning
 	p.StartedAt = time.Now()
@@ -211,19 +289,70 @@ func (p *Process) Start() error {
 	go p.captureStream("stderr", bufio.NewScanner(stderr))
 
 	// wait for exit in background
-	go p.waitForExit()
+	go p.waitForExit(cmd)
 
 	return nil
 }
 
+// captureStream reads stdout/stderr and discards it.
+// The structured logger (gRPC) is the only path to the TUI ring buffer.
+// If the process writes to stdout/stderr directly (e.g. panic, third-party lib),
+// it gets written to a fallback log file so it's not lost.
 func (p *Process) captureStream(name string, scanner *bufio.Scanner) {
 	for scanner.Scan() {
-		p.appendLog(name, scanner.Text())
+		p.writeRawLog(name, scanner.Text())
 	}
 }
 
-func (p *Process) waitForExit() {
-	err := p.cmd.Wait()
+func (p *Process) captureCmdOutput(stream string, r io.Reader) {
+	scanner := bufio.NewScanner(r)
+	for scanner.Scan() {
+		p.appendLog(stream, scanner.Text())
+	}
+}
+
+// writeRawLog writes a raw stdout/stderr line to the fallback log file.
+// The file is created lazily on first write.
+func (p *Process) writeRawLog(stream, text string) {
+	p.mu.Lock()
+	if p.rawLogFile == nil {
+		home, _ := os.UserHomeDir()
+		dir := filepath.Join(home, ".ascii", "logs")
+		os.MkdirAll(dir, 0755)
+		p.rawLogPath = filepath.Join(dir, p.Name+".log")
+		f, err := os.OpenFile(p.rawLogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+		if err != nil {
+			p.mu.Unlock()
+			return // can't open log file, drop the line
+		}
+		p.rawLogFile = f
+	}
+	f := p.rawLogFile
+	p.mu.Unlock()
+
+	line := fmt.Sprintf("%s [%s] %s\n", time.Now().Format("2006-01-02 15:04:05.000"), stream, text)
+	f.WriteString(line)
+}
+
+// RawLogPath returns the path to the fallback log file, or empty if none exists.
+func (p *Process) RawLogPath() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.rawLogPath
+}
+
+// closeRawLog closes the fallback log file if open.
+func (p *Process) closeRawLog() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.rawLogFile != nil {
+		p.rawLogFile.Close()
+		p.rawLogFile = nil
+	}
+}
+
+func (p *Process) waitForExit(cmd *exec.Cmd) {
+	err := cmd.Wait()
 
 	p.mu.Lock()
 	p.StoppedAt = time.Now()
@@ -242,8 +371,13 @@ func (p *Process) waitForExit() {
 	}
 	state := p.State
 	code := p.ExitCode
+	if p.waitDone != nil {
+		close(p.waitDone)
+		p.waitDone = nil
+	}
 	p.mu.Unlock()
 
+	p.closeRawLog()
 	p.appendLog("system", fmt.Sprintf("exited (code %d, state %s)", code, state))
 }
 
@@ -256,21 +390,19 @@ func (p *Process) Stop() error {
 	}
 	p.State = StateStopping
 	cmd := p.cmd
+	done := p.waitDone
 	timeout := p.Config.StopTimeout
 	p.mu.Unlock()
 
 	p.appendLog("system", "stopping (SIGTERM)")
+	if done == nil {
+		return fmt.Errorf("process %s has no exit waiter", p.Name)
+	}
 
 	// send SIGTERM to process group
 	syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
 
 	// wait for exit or timeout
-	done := make(chan struct{})
-	go func() {
-		cmd.Wait()
-		close(done)
-	}()
-
 	select {
 	case <-done:
 		return nil

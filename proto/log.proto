@@ -1,0 +1,47 @@
+syntax = "proto3";
+
+package ascii.log;
+
+option go_package = "github.com/bo/ascii/proto/logpb";
+
+import "google/protobuf/timestamp.proto";
+
+enum Level {
+  DEBUG = 0;
+  INFO  = 1;
+  WARN  = 2;
+  ERROR = 3;
+}
+
+enum EntryType {
+  STANDARD = 0;
+  ASCII    = 1;
+  DUMP     = 2;
+}
+
+message Field {
+  string key = 1;
+  string value = 2; // JSON-encoded for non-string types
+}
+
+message SourceLocation {
+  string file = 1;
+  int32  line = 2;
+  string func = 3;
+}
+
+message LogEntry {
+  google.protobuf.Timestamp time       = 1;
+  Level                     level      = 2;
+  EntryType                 type       = 3;
+  string                    component  = 4;
+  string                    message    = 5;
+  repeated Field            fields     = 6;
+  SourceLocation            source     = 7;
+}
+
+message SendResponse {}
+
+service LogService {
+  rpc Send(LogEntry) returns (SendResponse);
+}

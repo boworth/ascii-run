@@ -8,11 +8,15 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/bo/ascii/internal/config"
+	asciigrpc "github.com/bo/ascii/internal/grpc"
 	"github.com/bo/ascii/internal/process"
+	pb "github.com/bo/ascii/proto/logpb"
 )
 
 const (
@@ -41,8 +45,8 @@ func EnsureDir() error {
 
 // Request is a command from the CLI to the daemon.
 type Request struct {
-	Cmd     string   `json:"cmd"`              // run, stop, restart, status, attach, kill_ghost
-	Name    string   `json:"name"`             // process name
+	Cmd     string   `json:"cmd"`               // run, stop, restart, status, attach, kill_ghost
+	Name    string   `json:"name"`              // process name
 	Profile string   `json:"profile,omitempty"` // arg profile name
 	Args    []string `json:"args,omitempty"`    // raw pass-through args
 	// for kill_ghost
@@ -51,16 +55,24 @@ type Request struct {
 
 // Response is the daemon's reply.
 type Response struct {
-	OK      bool        `json:"ok"`
-	Error   string      `json:"error,omitempty"`
-	Data    interface{} `json:"data,omitempty"`
+	OK    bool        `json:"ok"`
+	Error string      `json:"error,omitempty"`
+	Data  interface{} `json:"data,omitempty"`
 }
 
-// LogEvent is a single log line sent over the attach stream.
+// LogEvent is a single log entry sent over the attach stream.
 type LogEvent struct {
-	Time   string `json:"time"`
-	Stream string `json:"stream"` // stdout, stderr, system, build
-	Text   string `json:"text"`
+	Time       string            `json:"time"`
+	Stream     string            `json:"stream,omitempty"` // stdout, stderr, system, build (raw)
+	Text       string            `json:"text"`
+	Level      string            `json:"level,omitempty"` // debug, info, warn, error
+	Component  string            `json:"component,omitempty"`
+	Fields     map[string]string `json:"fields,omitempty"`
+	SourceFile string            `json:"source_file,omitempty"`
+	SourceLine int               `json:"source_line,omitempty"`
+	SourceFunc string            `json:"source_func,omitempty"`
+	EntryType  string            `json:"entry_type,omitempty"` // standard, ascii, dump
+	Structured bool              `json:"structured,omitempty"`
 }
 
 // ProcessInfo is returned by status commands.
@@ -76,12 +88,14 @@ type ProcessInfo struct {
 
 // Daemon is the core process manager.
 type Daemon struct {
-	cfg       *config.Config
-	cfgPath   string
-	processes map[string]*process.Process
-	listener  net.Listener
-	mu        sync.Mutex
-	quit      chan struct{}
+	cfg        *config.Config
+	cfgPath    string
+	processes  map[string]*process.Process
+	pidIndex   map[int]*process.Process
+	listener   net.Listener
+	grpcServer *asciigrpc.Server
+	mu         sync.Mutex
+	quit       chan struct{}
 }
 
 func New(cfgPath string, cfg *config.Config) *Daemon {
@@ -89,6 +103,7 @@ func New(cfgPath string, cfg *config.Config) *Daemon {
 		cfg:       cfg,
 		cfgPath:   cfgPath,
 		processes: make(map[string]*process.Process),
+		pidIndex:  make(map[int]*process.Process),
 		quit:      make(chan struct{}),
 	}
 
@@ -98,6 +113,75 @@ func New(cfgPath string, cfg *config.Config) *Daemon {
 	}
 
 	return d
+}
+
+// RouteLog receives a structured log entry from the gRPC server and routes it
+// to the correct process by explicit process name first, then PID fallback.
+func (d *Daemon) RouteLog(pid int, processName string, entry *pb.LogEntry) {
+	d.mu.Lock()
+	var target *process.Process
+	if processName != "" {
+		target = d.processes[processName]
+	}
+	if target == nil && pid > 0 {
+		target = d.pidIndex[pid]
+		if target == nil {
+			for _, p := range d.processes {
+				if p.PID == pid {
+					target = p
+					d.pidIndex[pid] = p
+					break
+				}
+			}
+		}
+	}
+	d.mu.Unlock()
+
+	if target == nil {
+		return // unknown sender, drop
+	}
+
+	// convert proto entry to LogLine
+	level := strings.ToLower(entry.Level.String())
+	entryType := process.EntryStandard
+	switch entry.Type {
+	case pb.EntryType_ASCII:
+		entryType = process.EntryASCII
+	case pb.EntryType_DUMP:
+		entryType = process.EntryDump
+	}
+
+	fields := make(map[string]string, len(entry.Fields))
+	for _, f := range entry.Fields {
+		fields[f.Key] = f.Value
+	}
+
+	ts := time.Now()
+	if entry.Time != nil {
+		ts = entry.Time.AsTime()
+	}
+
+	var srcFile, srcFunc string
+	var srcLine int
+	if entry.Source != nil {
+		srcFile = entry.Source.File
+		srcLine = int(entry.Source.Line)
+		srcFunc = entry.Source.Func
+	}
+
+	line := process.LogLine{
+		Time:       ts,
+		Text:       entry.Message,
+		Level:      level,
+		Component:  entry.Component,
+		Fields:     fields,
+		SourceFile: srcFile,
+		SourceLine: srcLine,
+		SourceFunc: srcFunc,
+		Type:       entryType,
+	}
+
+	target.AppendStructured(line)
 }
 
 // Run starts the daemon: writes PID file, listens on unix socket, handles signals.
@@ -123,6 +207,14 @@ func (d *Daemon) Run() error {
 	d.listener = listener
 	defer listener.Close()
 	defer os.Remove(sockPath)
+
+	// start gRPC log server
+	d.grpcServer = asciigrpc.New(d)
+	go func() {
+		if err := d.grpcServer.Start(); err != nil {
+			fmt.Fprintf(os.Stderr, "grpc server error: %v\n", err)
+		}
+	}()
 
 	// handle signals
 	sigs := make(chan os.Signal, 1)
@@ -152,6 +244,11 @@ func (d *Daemon) Run() error {
 func (d *Daemon) Shutdown() {
 	fmt.Fprintf(os.Stderr, "ascii daemon shutting down\n")
 	close(d.quit)
+
+	// stop gRPC server
+	if d.grpcServer != nil {
+		d.grpcServer.Stop()
+	}
 
 	// stop all running processes
 	d.mu.Lock()
@@ -240,13 +337,8 @@ func (d *Daemon) handleAttach(conn net.Conn, name string) {
 
 	// send backlog
 	for _, line := range p.GetLogs() {
-		ev := LogEvent{
-			Time:   line.Time.Format("15:04:05"),
-			Stream: line.Stream,
-			Text:   line.Text,
-		}
-		if err := encoder.Encode(ev); err != nil {
-			return // client disconnected
+		if err := encoder.Encode(logLineToEvent(line)); err != nil {
+			return
 		}
 	}
 
@@ -256,21 +348,14 @@ func (d *Daemon) handleAttach(conn net.Conn, name string) {
 		select {
 		case ch <- line:
 		default:
-			// drop if channel full (slow client)
 		}
 	})
 	defer unsub()
 
-	// stream new lines until client disconnects
 	for {
 		select {
 		case line := <-ch:
-			ev := LogEvent{
-				Time:   line.Time.Format("15:04:05"),
-				Stream: line.Stream,
-				Text:   line.Text,
-			}
-			if err := encoder.Encode(ev); err != nil {
+			if err := encoder.Encode(logLineToEvent(line)); err != nil {
 				return
 			}
 		case <-d.quit:
@@ -324,6 +409,10 @@ func (d *Daemon) cmdRun(name string, profile string, extraArgs []string) Respons
 		return Response{OK: false, Error: err.Error()}
 	}
 
+	d.mu.Lock()
+	d.pidIndex[p.PID] = p
+	d.mu.Unlock()
+
 	return Response{OK: true, Data: map[string]int{"pid": p.PID}}
 }
 
@@ -335,9 +424,14 @@ func (d *Daemon) cmdStop(name string) Response {
 		return Response{OK: false, Error: fmt.Sprintf("unknown process: %s", name)}
 	}
 
+	pid := p.PID
 	if err := p.Stop(); err != nil {
 		return Response{OK: false, Error: err.Error()}
 	}
+
+	d.mu.Lock()
+	delete(d.pidIndex, pid)
+	d.mu.Unlock()
 
 	return Response{OK: true}
 }
@@ -350,9 +444,17 @@ func (d *Daemon) cmdRestart(name string) Response {
 		return Response{OK: false, Error: fmt.Sprintf("unknown process: %s", name)}
 	}
 
+	oldPID := p.PID
 	if err := p.Restart(); err != nil {
 		return Response{OK: false, Error: err.Error()}
 	}
+
+	d.mu.Lock()
+	if oldPID > 0 {
+		delete(d.pidIndex, oldPID)
+	}
+	d.pidIndex[p.PID] = p
+	d.mu.Unlock()
 
 	return Response{OK: true, Data: map[string]int{"pid": p.PID}}
 }
@@ -432,9 +534,40 @@ func (d *Daemon) cmdReload() Response {
 			}
 		}
 	}
+	// refresh PID index for currently running processes
+	d.pidIndex = make(map[int]*process.Process)
+	for _, p := range d.processes {
+		if p.PID > 0 && p.State == process.StateRunning {
+			d.pidIndex[p.PID] = p
+		}
+	}
 	d.mu.Unlock()
 
 	return Response{OK: true}
+}
+
+func logLineToEvent(line process.LogLine) LogEvent {
+	ev := LogEvent{
+		Time:       line.Time.Format("15:04:05"),
+		Stream:     line.Stream,
+		Text:       line.Text,
+		Level:      line.Level,
+		Component:  line.Component,
+		Fields:     line.Fields,
+		SourceFile: line.SourceFile,
+		SourceLine: line.SourceLine,
+		SourceFunc: line.SourceFunc,
+		Structured: line.Structured,
+	}
+	switch line.Type {
+	case process.EntryASCII:
+		ev.EntryType = "ascii"
+	case process.EntryDump:
+		ev.EntryType = "dump"
+	default:
+		ev.EntryType = "standard"
+	}
+	return ev
 }
 
 // IsRunning checks if a daemon is already running by trying to connect to the socket.
