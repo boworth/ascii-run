@@ -8,6 +8,7 @@ DuckDB store design lock completed: `docs/duckdb-store-design-lock-v1.md`.
 Worker pipeline lock completed: `docs/worker-pipeline-lock-v1.md`.
 DuckDB index optimization lock completed: `docs/duckdb-index-query-optimization-v1.md`.
 Query contract lock completed: `docs/query-contract-lock-v1.md`.
+Daemon robustness hardening completed: `docs/daemon-robustness-hardening-v1.md`.
 
 ## Phase 0: contract + baseline
 - [x] Baseline + DB-first contract lock

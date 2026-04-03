@@ -112,8 +112,9 @@ type Daemon struct {
 	routeRouted   atomic.Int64
 	routeUnknown  atomic.Int64
 
-	mu   sync.Mutex
-	quit chan struct{}
+	mu           sync.Mutex
+	quit         chan struct{}
+	shutdownOnce sync.Once
 }
 
 func New(cfgPath string, cfg *config.Config) *Daemon {
@@ -183,6 +184,9 @@ func (d *Daemon) RouteLog(pid int, processName string, entry *pb.LogEntry) {
 
 	fields := make(map[string]string, len(entry.Fields))
 	for _, f := range entry.Fields {
+		if f == nil {
+			continue
+		}
 		fields[f.Key] = f.Value
 	}
 
@@ -293,58 +297,60 @@ func (d *Daemon) Run() error {
 }
 
 func (d *Daemon) Shutdown() {
-	fmt.Fprintf(os.Stderr, "ascii daemon shutting down\n")
-	close(d.quit)
+	d.shutdownOnce.Do(func() {
+		fmt.Fprintf(os.Stderr, "ascii daemon shutting down\n")
+		close(d.quit)
 
-	// stop gRPC server
-	if d.grpcServer != nil {
-		d.grpcServer.Stop()
-	}
-	if d.ingestor != nil {
-		d.ingestor.Stop()
-	}
-	if d.dbSink != nil {
-		_ = d.dbSink.Close()
-		d.dbSink = nil
-	}
-
-	// stop all running processes
-	d.mu.Lock()
-	var wg sync.WaitGroup
-	for _, p := range d.processes {
-		if p.State == process.StateRunning {
-			wg.Add(1)
-			go func(p *process.Process) {
-				defer wg.Done()
-				p.Stop()
-			}(p)
+		// stop gRPC server
+		if d.grpcServer != nil {
+			d.grpcServer.Stop()
 		}
-	}
-	runs := make(map[string]string, len(d.runIDs))
-	for name, runID := range d.runIDs {
-		runs[name] = runID
-	}
-	d.runIDs = make(map[string]string)
-	d.mu.Unlock()
-	wg.Wait()
+		if d.ingestor != nil {
+			d.ingestor.Stop()
+		}
+		if d.dbSink != nil {
+			_ = d.dbSink.Close()
+			d.dbSink = nil
+		}
 
-	if d.ingestor != nil {
-		for name, runID := range runs {
-			if runID == "" {
-				continue
+		// stop all running processes
+		d.mu.Lock()
+		var wg sync.WaitGroup
+		for _, p := range d.processes {
+			if p.State == process.StateRunning {
+				wg.Add(1)
+				go func(p *process.Process) {
+					defer wg.Done()
+					_ = p.Stop()
+				}(p)
 			}
-			_ = d.ingestor.EndRun(store.RunMeta{
-				RunID:       runID,
-				ProcessName: name,
-				EndedAt:     time.Now(),
-				Status:      "stopped",
-			})
 		}
-	}
+		runs := make(map[string]string, len(d.runIDs))
+		for name, runID := range d.runIDs {
+			runs[name] = runID
+		}
+		d.runIDs = make(map[string]string)
+		d.mu.Unlock()
+		wg.Wait()
 
-	if d.listener != nil {
-		d.listener.Close()
-	}
+		if d.ingestor != nil {
+			for name, runID := range runs {
+				if runID == "" {
+					continue
+				}
+				_ = d.ingestor.EndRun(store.RunMeta{
+					RunID:       runID,
+					ProcessName: name,
+					EndedAt:     time.Now(),
+					Status:      "stopped",
+				})
+			}
+		}
+
+		if d.listener != nil {
+			_ = d.listener.Close()
+		}
+	})
 }
 
 func (d *Daemon) handleConn(conn net.Conn) {
@@ -514,12 +520,19 @@ func (d *Daemon) cmdRun(name string, profile string, extraArgs []string, debug b
 	d.mu.Unlock()
 
 	if d.ingestor != nil {
-		_ = d.ingestor.BeginRun(store.RunMeta{
+		if err := d.ingestor.BeginRun(store.RunMeta{
 			RunID:       runID,
 			ProcessName: name,
 			StartedAt:   time.Now(),
 			Status:      "running",
-		})
+		}); err != nil {
+			_ = p.Stop()
+			d.mu.Lock()
+			delete(d.pidIndex, p.PID)
+			delete(d.runIDs, name)
+			d.mu.Unlock()
+			return Response{OK: false, Error: fmt.Sprintf("failed to initialize run store: %v", err)}
+		}
 	}
 
 	return Response{OK: true, Data: map[string]interface{}{"pid": p.PID, "run_id": runID}}
@@ -546,12 +559,14 @@ func (d *Daemon) cmdStop(name string) Response {
 	d.mu.Unlock()
 
 	if d.ingestor != nil && runID != "" {
-		_ = d.ingestor.EndRun(store.RunMeta{
+		if err := d.ingestor.EndRun(store.RunMeta{
 			RunID:       runID,
 			ProcessName: name,
 			EndedAt:     time.Now(),
 			Status:      "stopped",
-		})
+		}); err != nil {
+			return Response{OK: false, Error: fmt.Sprintf("process stopped but failed to finalize run store: %v", err)}
+		}
 	}
 
 	return Response{OK: true}
@@ -580,12 +595,19 @@ func (d *Daemon) cmdRestart(name string) Response {
 	d.mu.Unlock()
 
 	if d.ingestor != nil {
-		_ = d.ingestor.BeginRun(store.RunMeta{
+		if err := d.ingestor.BeginRun(store.RunMeta{
 			RunID:       runID,
 			ProcessName: name,
 			StartedAt:   time.Now(),
 			Status:      "running",
-		})
+		}); err != nil {
+			_ = p.Stop()
+			d.mu.Lock()
+			delete(d.pidIndex, p.PID)
+			delete(d.runIDs, name)
+			d.mu.Unlock()
+			return Response{OK: false, Error: fmt.Sprintf("failed to initialize run store after restart: %v", err)}
+		}
 	}
 
 	return Response{OK: true, Data: map[string]interface{}{"pid": p.PID, "run_id": runID}}
