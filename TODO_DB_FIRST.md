@@ -27,8 +27,8 @@ Policy lock (completed): MCP reads only from the formatted DuckDB query layer.
 - [x] Documentation pass (DB/query-first architecture)
 
 ## Phase 4: MCP only after DB/query layer is ready
-- [ ] Implement MCP scaffold using query layer only
-- [ ] Implement MCP read-only tools backed only by DB
+- [x] Implement MCP scaffold using query layer only
+- [x] Implement MCP read-only tools backed only by DB
 - [ ] Implement MCP process-control tools (optional)
 
 ## Phase 5: hardening + release

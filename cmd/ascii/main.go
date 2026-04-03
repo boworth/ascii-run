@@ -13,7 +13,9 @@ import (
 
 	"github.com/bo/ascii/internal/config"
 	"github.com/bo/ascii/internal/daemon"
+	"github.com/bo/ascii/internal/mcp"
 	"github.com/bo/ascii/internal/process"
+	querysvc "github.com/bo/ascii/internal/query"
 )
 
 func main() {
@@ -57,6 +59,8 @@ func main() {
 	case "attach":
 		requireArg(2, "process name")
 		cmdAttach(os.Args[2])
+	case "mcp":
+		cmdMCP()
 	default:
 		fmt.Fprintf(os.Stderr, "unknown command: %s\n", cmd)
 		printUsage()
@@ -74,6 +78,7 @@ Usage:
   ascii status            Show all process states
   ascii metrics           Show daemon ingestion/store metrics
   ascii attach <name>     Open TUI to watch a running process
+  ascii mcp               Start MCP stdio server (DB/query layer only)
   ascii add <path>        Add a project to ascii.yaml
   ascii list              List configured processes
   ascii kill-ghost <name> Kill a ghost process from a prior run
@@ -281,6 +286,21 @@ func cmdMetrics() {
 
 	b, _ := json.MarshalIndent(resp.Data, "", "  ")
 	fmt.Println(string(b))
+}
+
+func cmdMCP() {
+	svc, err := querysvc.NewDuckDBService(daemon.AgentStorePath())
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error opening embedded store: %v\n", err)
+		os.Exit(1)
+	}
+	defer svc.Close()
+
+	server := mcp.NewServer(svc, os.Stdin, os.Stdout)
+	if err := server.Run(); err != nil {
+		fmt.Fprintf(os.Stderr, "mcp server error: %v\n", err)
+		os.Exit(1)
+	}
 }
 
 func cmdKillGhost(name string) {
