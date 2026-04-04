@@ -1,6 +1,6 @@
 # TODO — DB-first execution plan
 
-Policy lock (completed): MCP reads only from the formatted DuckDB query layer.
+Policy lock (completed): Agent queries read only from the formatted DuckDB query layer.
 
 Execution alignment checkpoint completed: `docs/alignment-checkpoint-2026-04-03.md`.
 Log behavior lock completed: `docs/log-behavior-lock-v1.md`.
@@ -37,14 +37,14 @@ Daemon robustness hardening completed: `docs/daemon-robustness-hardening-v1.md`.
 - [x] Query contract tests (pre-MCP)
 - [x] Documentation pass (DB/query-first architecture)
 
-## Phase 4: MCP only after DB/query layer is ready
-- [x] Implement MCP scaffold using query layer only
-- [x] Implement MCP read-only tools backed only by DB
-- [ ] Implement MCP process-control tools (optional)
+## Phase 4: Agent-facing CLI (primary interface)
+- [x] `ascii logs <name>` with --level, --component, --search, --last, --func (JSON output)
+- [x] `ascii profile <name>` with --func, --sort (JSON output)
+- [x] JSON output on `ascii status`, `ascii metrics`
+- [x] MCP server wrapping the same query layer
 
 ## Phase 5: hardening + release
 - [ ] Daemon robustness hardening
-- [ ] CLI debug/read tooling for DB query validation
 - [ ] CLI + packaging hardening
 - [ ] Multi-language smoke validation
 - [ ] Release/readiness pass

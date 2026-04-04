@@ -2,7 +2,7 @@
 
 ## what it is
 
-A process manager and logging harness for dev workflows, designed for both humans (TUI) and AI agents (MCP). Run, monitor, and query your services from the terminal or through an agent.
+A process manager and logging harness for dev workflows, designed for both humans (TUI) and AI agents (CLI). Run, monitor, and query your services from the terminal or through an agent.
 
 ## what's built
 
@@ -51,16 +51,21 @@ A process manager and logging harness for dev workflows, designed for both human
 ## what's next (DB-first)
 
 ### Completed foundation
-- DB-first contract lock is in place (MCP must read via query layer only)
+- DB-first contract lock is in place (CLI queries must read via query layer only)
 - Canonical log model + DuckDB schema docs are defined
 - Ingestion worker writes canonical events + dedup aggregates
 - Embedded DuckDB sink, migrations, and indexes are implemented
 - Route/worker/store observability is implemented (`ascii metrics`)
 - Integration tests cover ingestion correctness and offline/reconnect consistency
-- Pre-MCP DuckDB query service + query contract tests are implemented
+- DuckDB query service + v1 query contract tests are implemented (logs/inspect/around, run+window diffs, profile stats+diff, status)
+- Run metadata includes git context capture (commit/branch/dirty) at process startup (best-effort; empty on non-git projects)
+- Query CLI commands implemented: `ascii logs <name>`, `ascii profile <name>`
+- `ascii status` and `ascii metrics` now emit JSON
+- MCP tool surface migrated to v1 query interface
+- Inline profiler (`log.Profile`) with zero-alloc hot path, rolling aggregation
+- Delve trace integration (`ascii run --debug`, `ascii trace set/list/clear`)
 
 ### Next
-1. Implement MCP stdio scaffold wired only to `internal/query` service
-2. Implement MCP read-only tools backed strictly by DuckDB query methods
-3. Add optional process-control MCP tools (separate pass)
-4. Hardening pass (daemon resilience, packaging/assets, multi-language smoke)
+1. Hardening pass (daemon resilience, packaging/assets, multi-language smoke)
+2. CLI polish pass (validation and UX tightening for query flags)
+3. Release/readiness pass
