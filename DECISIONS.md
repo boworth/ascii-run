@@ -5,12 +5,12 @@
 ## DB-first contract lock (2026-04-03)
 
 **DECIDED (hard rule):**
-- MCP tools must read **only** from the formatted DuckDB-backed query layer.
-- MCP tools must **not** read from the in-memory ring buffer directly.
-- MCP tools must **not** query DuckDB directly from tool handlers; they call a single internal query service interface.
+- Agent-facing queries (CLI `--json`, MCP if added) must read **only** from the formatted DuckDB-backed query layer.
+- Agent queries must **not** read from the in-memory ring buffer directly.
+- Agent queries must **not** query DuckDB directly from CLI handlers; they call a single internal query service interface.
 - Ring buffer remains a TUI/attach UX buffer, not an agent data source.
 
-This contract is locked before MCP implementation so all query semantics are defined and tested at the DB layer first.
+This contract is locked so all query semantics are defined and tested at the DB layer first.
 
 ### 1. Logger API
 What the developer imports and calls in their code.
@@ -81,12 +81,12 @@ Where logs live and how they're queryable.
 - The worker forks the stream into two separate outputs:
   1. **Frontend buffer** — in-memory ring buffer for the TUI. Max 1500 rows per process.
      Human-readable format, optimized for display. **Not a source for MCP queries.**
-  2. **Agent store** — a curated, deduplicated, structured DB optimized for MCP queries.
+  2. **Agent store** — a curated, deduplicated, structured DB optimized for agent queries.
      This is a processed/interpreted version of the logs, not a raw dump.
 - The worker handles: dedup, keyword extraction, source context attachment, grouping,
   and deciding what granularity to store at for the agent.
 - Cold storage: DuckDB (embedded, via go-duckdb). Self-contained, no external deps.
-- Lifecycle: only stores the most recent run. Flush/clear on new run unless configured otherwise.
+- Lifecycle: retains last N runs per process (default: 5, configurable via `retain_runs` in ascii.yaml). Prunes oldest runs when a new run starts and count exceeds the limit.
 - Flush interval to DuckDB: ~100ms batches.
 - Multi-key indexing: queryable by component, level, file, function — any combination.
 - Dedup is strict: only exact same message + source path = same entry. Count + first/last seen as metadata.
@@ -155,42 +155,84 @@ The human-facing live view.
 ### 6. Language
 
 **DECIDED:**
-- Harness (process management, log collection, ring buffer, DuckDB, gRPC server, MCP server): Go
+- Harness (process management, log collection, ring buffer, DuckDB, gRPC server): Go
 - Frontend TUI: Bun/TypeScript (tui.ts)
 - First supported target language for logging: Go (multi-language via gRPC later)
 
-### 7. MCP Server
-The agent-facing query interface.
+### 7. Agent Interface
 
 **DECIDED:**
-- First target: Claude Code integration (stdio transport)
-- Agent has full process control (start, stop, restart) — Claude Code requires user permission
-  for every tool call anyway, so the human always approves before anything happens
-- Two-level tool design:
-  1. Top-level view — short keys, component status, error counts. Minimal tokens.
-  2. Drill-down — agent picks a key, gets full structured context (source location, fields, etc.)
-- No pagination — the tool design ensures responses are already scoped tight enough
-- MCP server is a component of the Go harness, queries the same agent store the worker writes to
-- MCP handler code is forbidden from reading ring buffers directly; all reads go through the query service
+- CLI is the primary agent interface. Every query command supports `--json` for structured output.
+- Agents (Claude Code) call `ascii` via Bash tool — composable, programmatic, no custom protocol.
+- MCP is optional and secondary — if built, each MCP tool calls the same CLI/Go functions underneath.
+- This approach gives flexibility: CLI works for humans, agents, scripts, and future MCP without duplication.
+- DB-first contract still holds — CLI query commands read from DuckDB via the query service, not ring buffers.
+
+**Query modes:**
+
+Queries return analytical results, not raw logs. The default behavior is aggregation — the agent gets patterns, not lines.
+
+1. **Aggregation** (default on all queries):
+   Never return raw log lines. Group by distinct message+source, return counts, first/last seen, affected components. Agent gets a map of the problem space, not a wall of text.
+
+2. **Correlation** (`--correlate <event_id|timestamp>`):
+   Given a specific event, show what was happening across all components in a time window around it. Agent sees causality — what else was going on when this error fired.
+
+3. **Diffing** (`--diff [run_id]`):
+   Compare current run to a previous run (default: last clean run). What errors are new? What components got slower? What started failing? Agent doesn't need to know what "normal" looks like — the tool shows the delta.
+
+4. **Topology** (future):
+   Infer component relationships from log patterns. If auth errors, what downstream components are affected. Hardest to implement — requires component dependency graph.
+
+**CLI commands (agent-facing):**
+- `ascii status --json` — process list with state, pid, uptime
+- `ascii logs <name> --json` — aggregated log query with filters:
+  - `--level error,warn` — filter by severity
+  - `--component auth,db` — filter by component
+  - `--search "timeout"` — keyword search across message and fields
+  - `--last 5m` — time window (5m, 1h, etc.)
+  - `--limit 20` — max result groups (default: 50)
+  - `--func HandleOrder` — filter by source function
+  - `--correlate <id>` — cross-component correlation around an event
+  - `--diff` — compare against last clean run
+  - `--raw` — bypass aggregation, return individual log entries (escape hatch)
+- `ascii profile <name> --json` — profiler stats per function
+  - `--func HandleOrder` — filter to specific function
+  - `--sort avg_ns` — sort by metric (avg_ns, max_ns, allocs, count)
+  - `--diff` — compare timing against previous run
+- `ascii trace set/list/clear <name>` — Delve tracepoint management
+- `ascii run/stop/restart <name>` — process control
+
+**Response format:**
+- All `--json` output is newline-delimited JSON objects or a JSON array
+- Compact by default — no pretty-printing unless `--pretty`
+- Errors go to stderr, data goes to stdout (so agents can pipe cleanly)
 
 **OPEN:**
-- Exact tool definitions and response formats
-- What does the top-level view actually return — components? error classes? both?
-- How does the agent specify what it wants to drill into — IDs? component names? keywords?
-- stdio transport mechanics for Claude Code integration specifically
+- Exact JSON response shapes per command
+- Correlation time window size (fixed? configurable? auto-detect?)
+- How diffing identifies "last clean run" (exit code 0? manual tag?)
 
 ### 8. CLI
 How the user interacts with ascii from the terminal.
 
 **DECIDED:**
-- `ascii run <target>` — build and start process in background, begin collecting logs
+- `ascii run [--debug] [--wait] [--timeout 30s] <target>` — build and start process
+  - Default: backgrounds the process, returns immediately with pid/run_id
+  - `--wait`: blocks until the process exits, then dumps run summary (exit code, duration, error count, aggregated log patterns) as JSON to stdout. Claude Code can run this in background natively and gets notified on completion.
+  - `--timeout 30s`: only with `--wait`. Kills the process after the duration and returns what was captured. Accepts Go duration strings (30s, 5m, 1h).
+  - `--debug`: launches under Delve for tracing
 - `ascii attach <name>` — open TUI to watch a running process (detach freely, process keeps running)
 - `ascii stop <name>` — graceful shutdown
 - `ascii restart <name>` — stop + run
 - `ascii status` — list running processes and their state
+- `ascii logs <name> [filters]` — query logs from DuckDB with natural flags
+- `ascii profile <name>` — show profiler stats
+- `ascii trace set|list|clear <name>` — manage Delve tracepoints
 - `ascii list` — show all configured processes
 - Config via `.ascii.yaml` at project root — paths, build commands, restart policies, etc.
 - Works from any directory as long as `.ascii.yaml` is at or above cwd.
+- All query/status commands support `--json` for agent consumption.
 
 ## Architecture
 
@@ -203,11 +245,14 @@ How the user interacts with ascii from the terminal.
                               │  │ processor│─▶│ (agent   │  │
 ┌─────────────┐  attach       │  └────┬─────┘  │  store)  │  │
 │  TUI        │◀──────────────│       │        └──────────┘  │
-│  (bun tui.ts)│  ring buffer │       │                      │
-└─────────────┘               │  ┌────▼─────┐  ┌──────────┐  │
-                              │  │ ring     │  │ MCP      │  │
-┌─────────────┐  MCP stdio    │  │ buffer   │  │ server   │  │
-│  AI Agent   │◀──────────────│  │ (1500row)│  │ (stdio)  │  │
-│  (Claude)   │               │  └──────────┘  └──────────┘  │
-└─────────────┘               └──────────────────────────────┘
+│  (bun tui.ts)│  ring buffer │       │            ▲         │
+└─────────────┘               │  ┌────▼─────┐     │         │
+                              │  │ ring     │     │         │
+┌─────────────┐  CLI --json   │  │ buffer   │     │         │
+│  AI Agent   │──────────────▶│  │ (1500row)│  query svc   │
+│  (Claude    │  ascii logs   │  └──────────┘     │         │
+│   Code)     │  ascii status │                   │         │
+│             │  ascii profile│  ┌────────────────┘         │
+│             │◀──────────────│  │ CLI query layer           │
+└─────────────┘  JSON stdout  │  └──────────────────────────┘
 ```
