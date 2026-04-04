@@ -41,6 +41,7 @@ type grpcConn struct {
 
 	notifyCh chan struct{}
 	stopCh   chan struct{}
+	wg       sync.WaitGroup
 }
 
 func grpcSocketPath() string {
@@ -56,10 +57,12 @@ func (c *grpcConn) init() {
 	c.notifyCh = make(chan struct{}, 1)
 	c.stopCh = make(chan struct{})
 	c.processName = os.Getenv("ASCII_PROCESS_NAME")
+	c.wg.Add(1)
 	go c.run()
 }
 
 func (c *grpcConn) run() {
+	defer c.wg.Done()
 	retry := minReconnectInterval
 	for {
 		select {
@@ -239,6 +242,7 @@ func (c *grpcConn) close() {
 	default:
 		close(c.stopCh)
 	}
+	c.wg.Wait()
 }
 
 func (c *grpcConn) logDisconnected() {

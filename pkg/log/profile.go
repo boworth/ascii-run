@@ -44,12 +44,14 @@ var prof = &profilerState{}
 type profilerState struct {
 	once sync.Once
 
-	mu    sync.Mutex
-	funcs map[string]*profileStats
+	mu     sync.Mutex
+	funcs  map[string]*profileStats
+	stopCh chan struct{}
 }
 
 func (p *profilerState) init() {
 	p.funcs = make(map[string]*profileStats)
+	p.stopCh = make(chan struct{})
 	go p.flushLoop()
 }
 
@@ -79,8 +81,24 @@ func (p *profilerState) record(name string, wallNs int64, hasMem bool, allocByte
 func (p *profilerState) flushLoop() {
 	ticker := time.NewTicker(profileFlushInterval)
 	defer ticker.Stop()
-	for range ticker.C {
-		p.flush()
+	for {
+		select {
+		case <-ticker.C:
+			p.flush()
+		case <-p.stopCh:
+			return
+		}
+	}
+}
+
+// stop terminates the flush loop. Safe to call even if init() was never called.
+func (p *profilerState) stop() {
+	p.once.Do(p.init) // ensure stopCh exists
+	select {
+	case <-p.stopCh:
+		return // already stopped
+	default:
+		close(p.stopCh)
 	}
 }
 

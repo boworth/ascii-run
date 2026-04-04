@@ -228,7 +228,16 @@ func (l *Logger) fileFallback(entry *pb.LogEntry) {
 	f.WriteString(buf.String())
 }
 
-// Close shuts down the gRPC connection. Call in main() defer if desired.
+// Close shuts down the gRPC connection, profiler flush loop, and fallback file.
+// Call in main() defer if desired.
 func Close() {
+	prof.stop()
 	conn.close()
+
+	fallbackMu.Lock()
+	if fallbackFile != nil {
+		fallbackFile.Close()
+		fallbackFile = nil
+	}
+	fallbackMu.Unlock()
 }
