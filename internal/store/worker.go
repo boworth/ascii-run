@@ -12,6 +12,14 @@ import (
 	pb "github.com/bo/ascii/proto/logpb"
 )
 
+const (
+	defaultBatchInterval    = 100 * time.Millisecond
+	defaultQueueSize        = 4096
+	initialPendingEventsCap = 512
+	initialDedupMapCap      = 256
+	fallbackRunID           = "active"
+)
+
 type Input struct {
 	RunID       string
 	ProcessName string

@@ -16,7 +16,8 @@ import (
 const duckdbDriverName = "duckdb"
 
 type DuckDBSink struct {
-	db *sql.DB
+	db         *sql.DB
+	retainRuns int
 
 	beginRuns    atomic.Int64
 	endRuns      atomic.Int64
@@ -51,7 +52,8 @@ func (s *DuckDBSink) Stats() SinkStats {
 }
 
 type DuckDBConfig struct {
-	Path string
+	Path       string
+	RetainRuns int
 }
 
 func NewDuckDBSink(cfg DuckDBConfig) (*DuckDBSink, error) {
@@ -70,7 +72,12 @@ func NewDuckDBSink(cfg DuckDBConfig) (*DuckDBSink, error) {
 		return nil, fmt.Errorf("ping duckdb: %w", err)
 	}
 
-	s := &DuckDBSink{db: db}
+	retainRuns := cfg.RetainRuns
+	if retainRuns <= 0 {
+		retainRuns = 10
+	}
+
+	s := &DuckDBSink{db: db, retainRuns: retainRuns}
 	if err := s.migrate(context.Background()); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -101,25 +108,53 @@ func (s *DuckDBSink) BeginRun(ctx context.Context, run RunMeta) error {
 	}
 	defer tx.Rollback()
 
-	// v1 lifecycle policy: keep only most recent run.
-	if _, err := tx.ExecContext(ctx, `DELETE FROM runs;`); err != nil {
-		s.errors.Add(1)
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM log_events;`); err != nil {
-		s.errors.Add(1)
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM log_dedup;`); err != nil {
-		s.errors.Add(1)
-		return err
-	}
-
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO runs (run_id, process_name, started_at, ended_at, status, git_commit, git_branch, git_dirty)
 		VALUES (?, ?, ?, NULL, ?, ?, ?, ?)
 	`, run.RunID, run.ProcessName, run.StartedAt, statusOrDefault(run.Status, constants.RunStatusRunning), run.GitCommit, run.GitBranch, run.GitDirty); err != nil {
 		return err
+	}
+
+	oldRows, err := tx.QueryContext(ctx, `
+		SELECT run_id
+		FROM runs
+		WHERE process_name = ?
+		ORDER BY started_at DESC
+		OFFSET ?
+	`, run.ProcessName, s.retainRuns)
+	if err != nil {
+		s.errors.Add(1)
+		return err
+	}
+	defer oldRows.Close()
+
+	var pruneRunIDs []string
+	for oldRows.Next() {
+		var runID string
+		if err := oldRows.Scan(&runID); err != nil {
+			s.errors.Add(1)
+			return err
+		}
+		pruneRunIDs = append(pruneRunIDs, runID)
+	}
+	if err := oldRows.Err(); err != nil {
+		s.errors.Add(1)
+		return err
+	}
+
+	for _, pruneRunID := range pruneRunIDs {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM log_events WHERE run_id = ? AND process_name = ?`, pruneRunID, run.ProcessName); err != nil {
+			s.errors.Add(1)
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM log_dedup WHERE run_id = ? AND process_name = ?`, pruneRunID, run.ProcessName); err != nil {
+			s.errors.Add(1)
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM runs WHERE run_id = ? AND process_name = ?`, pruneRunID, run.ProcessName); err != nil {
+			s.errors.Add(1)
+			return err
+		}
 	}
 
 	if err := tx.Commit(); err != nil {
