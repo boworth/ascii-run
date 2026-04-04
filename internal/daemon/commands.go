@@ -47,12 +47,34 @@ func (d *Daemon) handleRequest(req Request) Response {
 	}
 }
 
-func (d *Daemon) cmdRun(name string, profile string, extraArgs []string, debug bool) Response {
+func (d *Daemon) processByName(name string) (*process.Process, Response, bool) {
 	d.mu.Lock()
 	p, ok := d.processes[name]
 	d.mu.Unlock()
 	if !ok {
-		return Response{OK: false, Error: fmt.Sprintf("unknown process: %s", name)}
+		return nil, Response{OK: false, Error: fmt.Sprintf("unknown process: %s", name)}, false
+	}
+	return p, Response{}, true
+}
+
+func (d *Daemon) debugProcessByName(name string, includeHint bool) (*process.Process, Response, bool) {
+	p, resp, ok := d.processByName(name)
+	if !ok {
+		return nil, resp, false
+	}
+	if !p.IsDebugMode() {
+		if includeHint {
+			return nil, Response{OK: false, Error: fmt.Sprintf("process %s is not in debug mode (use: ascii run --debug %s)", name, name)}, false
+		}
+		return nil, Response{OK: false, Error: fmt.Sprintf("process %s is not in debug mode", name)}, false
+	}
+	return p, Response{}, true
+}
+
+func (d *Daemon) cmdRun(name string, profile string, extraArgs []string, debug bool) Response {
+	p, resp, ok := d.processByName(name)
+	if !ok {
+		return resp
 	}
 
 	// validate profile exists if specified
@@ -130,11 +152,9 @@ func (d *Daemon) cmdRun(name string, profile string, extraArgs []string, debug b
 }
 
 func (d *Daemon) cmdStop(name string) Response {
-	d.mu.Lock()
-	p, ok := d.processes[name]
-	d.mu.Unlock()
+	p, resp, ok := d.processByName(name)
 	if !ok {
-		return Response{OK: false, Error: fmt.Sprintf("unknown process: %s", name)}
+		return resp
 	}
 
 	pid := p.GetPID()
@@ -164,11 +184,9 @@ func (d *Daemon) cmdStop(name string) Response {
 }
 
 func (d *Daemon) cmdRestart(name string) Response {
-	d.mu.Lock()
-	p, ok := d.processes[name]
-	d.mu.Unlock()
+	p, resp, ok := d.processByName(name)
 	if !ok {
-		return Response{OK: false, Error: fmt.Sprintf("unknown process: %s", name)}
+		return resp
 	}
 
 	oldPID := p.GetPID()
@@ -255,11 +273,9 @@ func (d *Daemon) cmdStatus() Response {
 }
 
 func (d *Daemon) cmdStatusOne(name string) Response {
-	d.mu.Lock()
-	p, ok := d.processes[name]
-	d.mu.Unlock()
+	p, resp, ok := d.processByName(name)
 	if !ok {
-		return Response{OK: false, Error: fmt.Sprintf("unknown process: %s", name)}
+		return resp
 	}
 
 	snap := p.Info()
@@ -345,14 +361,9 @@ func (d *Daemon) cmdMetrics() Response {
 }
 
 func (d *Daemon) cmdTraceSet(name, funcName string) Response {
-	d.mu.Lock()
-	p, ok := d.processes[name]
-	d.mu.Unlock()
+	p, resp, ok := d.debugProcessByName(name, true)
 	if !ok {
-		return Response{OK: false, Error: fmt.Sprintf("unknown process: %s", name)}
-	}
-	if !p.IsDebugMode() {
-		return Response{OK: false, Error: fmt.Sprintf("process %s is not in debug mode (use: ascii run --debug %s)", name, name)}
+		return resp
 	}
 	dc := p.DelveClient()
 	if dc == nil {
@@ -366,14 +377,9 @@ func (d *Daemon) cmdTraceSet(name, funcName string) Response {
 }
 
 func (d *Daemon) cmdTraceList(name string) Response {
-	d.mu.Lock()
-	p, ok := d.processes[name]
-	d.mu.Unlock()
+	p, resp, ok := d.debugProcessByName(name, false)
 	if !ok {
-		return Response{OK: false, Error: fmt.Sprintf("unknown process: %s", name)}
-	}
-	if !p.IsDebugMode() {
-		return Response{OK: false, Error: fmt.Sprintf("process %s is not in debug mode", name)}
+		return resp
 	}
 	dc := p.DelveClient()
 	if dc == nil {
@@ -395,14 +401,9 @@ func (d *Daemon) cmdTraceList(name string) Response {
 }
 
 func (d *Daemon) cmdTraceClear(name, idStr string) Response {
-	d.mu.Lock()
-	p, ok := d.processes[name]
-	d.mu.Unlock()
+	p, resp, ok := d.debugProcessByName(name, false)
 	if !ok {
-		return Response{OK: false, Error: fmt.Sprintf("unknown process: %s", name)}
-	}
-	if !p.IsDebugMode() {
-		return Response{OK: false, Error: fmt.Sprintf("process %s is not in debug mode", name)}
+		return resp
 	}
 	dc := p.DelveClient()
 	if dc == nil {
