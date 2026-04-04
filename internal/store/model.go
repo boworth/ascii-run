@@ -51,4 +51,7 @@ type RunMeta struct {
 	StartedAt   time.Time
 	EndedAt     time.Time
 	Status      string // running|stopped|crashed
+	GitCommit   string
+	GitBranch   string
+	GitDirty    bool
 }

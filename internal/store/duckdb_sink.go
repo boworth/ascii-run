@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/bo/ascii/internal/constants"
 	_ "github.com/marcboeker/go-duckdb"
 )
 
@@ -57,7 +58,7 @@ func NewDuckDBSink(cfg DuckDBConfig) (*DuckDBSink, error) {
 	if cfg.Path == "" {
 		return nil, fmt.Errorf("duckdb path is required")
 	}
-	if err := os.MkdirAll(filepath.Dir(cfg.Path), 0755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(cfg.Path), constants.DirPerm); err != nil {
 		return nil, fmt.Errorf("create duckdb dir: %w", err)
 	}
 	db, err := sql.Open(duckdbDriverName, cfg.Path)
@@ -115,9 +116,9 @@ func (s *DuckDBSink) BeginRun(ctx context.Context, run RunMeta) error {
 	}
 
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO runs (run_id, process_name, started_at, ended_at, status)
-		VALUES (?, ?, ?, NULL, ?)
-	`, run.RunID, run.ProcessName, run.StartedAt, statusOrDefault(run.Status, "running")); err != nil {
+		INSERT INTO runs (run_id, process_name, started_at, ended_at, status, git_commit, git_branch, git_dirty)
+		VALUES (?, ?, ?, NULL, ?, ?, ?, ?)
+	`, run.RunID, run.ProcessName, run.StartedAt, statusOrDefault(run.Status, constants.RunStatusRunning), run.GitCommit, run.GitBranch, run.GitDirty); err != nil {
 		return err
 	}
 
@@ -140,7 +141,7 @@ func (s *DuckDBSink) EndRun(ctx context.Context, run RunMeta) error {
 		UPDATE runs
 		SET ended_at = ?, status = ?
 		WHERE run_id = ?
-	`, run.EndedAt, statusOrDefault(run.Status, "stopped"), run.RunID)
+	`, run.EndedAt, statusOrDefault(run.Status, constants.RunStatusStopped), run.RunID)
 	if err != nil {
 		s.errors.Add(1)
 		return err
@@ -307,6 +308,11 @@ func (s *DuckDBSink) migrate(ctx context.Context) error {
 		`},
 		{id: "0003_drop_incompatible_last_seen_index", sql: `
 			DROP INDEX IF EXISTS idx_dedup_run_process_last_seen;
+		`},
+		{id: "0004_runs_git_context", sql: `
+			ALTER TABLE runs ADD COLUMN IF NOT EXISTS git_commit TEXT;
+			ALTER TABLE runs ADD COLUMN IF NOT EXISTS git_branch TEXT;
+			ALTER TABLE runs ADD COLUMN IF NOT EXISTS git_dirty BOOLEAN DEFAULT false;
 		`},
 	}
 
