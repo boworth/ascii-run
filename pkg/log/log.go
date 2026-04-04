@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/bo/ascii/internal/constants"
 	pb "github.com/bo/ascii/proto/logpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -29,8 +30,8 @@ func ensureFallbackFile() *os.File {
 	}
 
 	home, _ := os.UserHomeDir()
-	dir := filepath.Join(home, ".ascii", "logs")
-	os.MkdirAll(dir, 0755)
+	dir := filepath.Join(home, constants.AsciiDir, "logs")
+	os.MkdirAll(dir, constants.DirPerm)
 
 	name := os.Getenv("ASCII_PROCESS_NAME")
 	if name == "" {
@@ -38,7 +39,7 @@ func ensureFallbackFile() *os.File {
 	}
 	fallbackPath = filepath.Join(dir, name+".log")
 
-	f, err := os.OpenFile(fallbackPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	f, err := os.OpenFile(fallbackPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, constants.FilePerm)
 	if err != nil {
 		return nil
 	}
@@ -213,7 +214,7 @@ func (l *Logger) fileFallback(entry *pb.LogEntry) {
 	}
 
 	level := strings.ToUpper(entry.Level.String())
-	ts := time.Now().Format("2006-01-02 15:04:05.000")
+	ts := time.Now().Format(constants.TimestampFormatMillis)
 
 	var buf strings.Builder
 	buf.WriteString(fmt.Sprintf("%s [%s] [%s] %s", ts, level, entry.Component, entry.Message))

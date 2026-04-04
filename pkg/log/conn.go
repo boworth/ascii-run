@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/bo/ascii/internal/constants"
 	pb "github.com/bo/ascii/proto/logpb"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -44,7 +45,7 @@ type grpcConn struct {
 
 func grpcSocketPath() string {
 	home, _ := os.UserHomeDir()
-	return filepath.Join(home, ".ascii", grpcSocketName)
+	return filepath.Join(home, constants.AsciiDir, grpcSocketName)
 }
 
 // init starts the background transport loop once.
@@ -108,7 +109,7 @@ func (c *grpcConn) run() {
 		}
 
 		ctx, cancel := context.WithTimeout(context.Background(), sendTimeout)
-		ctx = metadata.AppendToOutgoingContext(ctx, "x-ascii-process", c.processName)
+		ctx = metadata.AppendToOutgoingContext(ctx, constants.MetadataKeyProcess, c.processName)
 		_, err := client.Send(ctx, entry)
 		cancel()
 		if err != nil {
@@ -249,7 +250,7 @@ func (c *grpcConn) logDisconnected() {
 	c.reportedDown = true
 	if f := ensureFallbackFile(); f != nil {
 		fmt.Fprintf(f, "%s [WARN] ascii log transport disconnected; writing to fallback log\n",
-			time.Now().Format("2006-01-02 15:04:05.000"))
+			time.Now().Format(constants.TimestampFormatMillis))
 	}
 }
 
@@ -262,7 +263,7 @@ func (c *grpcConn) logReconnected() {
 	c.reportedDown = false
 	if f := ensureFallbackFile(); f != nil {
 		fmt.Fprintf(f, "%s [INFO] ascii log transport reconnected\n",
-			time.Now().Format("2006-01-02 15:04:05.000"))
+			time.Now().Format(constants.TimestampFormatMillis))
 	}
 }
 

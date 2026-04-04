@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/bo/ascii/internal/constants"
 	pb "github.com/bo/ascii/proto/logpb"
 )
 
@@ -62,10 +63,10 @@ type Worker struct {
 
 func NewWorker(cfg Config) *Worker {
 	if cfg.BatchInterval <= 0 {
-		cfg.BatchInterval = 100 * time.Millisecond
+		cfg.BatchInterval = defaultBatchInterval
 	}
 	if cfg.QueueSize <= 0 {
-		cfg.QueueSize = 4096
+		cfg.QueueSize = defaultQueueSize
 	}
 	if cfg.Sink == nil {
 		cfg.Sink = NoopSink{}
@@ -163,8 +164,8 @@ func (w *Worker) loop() {
 	ticker := time.NewTicker(w.cfg.BatchInterval)
 	defer ticker.Stop()
 
-	pendingEvents := make([]CanonicalEvent, 0, 512)
-	dedup := make(map[string]*DedupAggregate, 256)
+	pendingEvents := make([]CanonicalEvent, 0, initialPendingEventsCap)
+	dedup := make(map[string]*DedupAggregate, initialDedupMapCap)
 
 	flush := func() {
 		if len(pendingEvents) == 0 {
@@ -271,14 +272,14 @@ func (w *Worker) normalize(in Input) CanonicalEvent {
 		}
 		fields[f.Key] = f.Value // duplicate keys: last write wins
 	}
-	fieldsJSON := "{}"
+	fieldsJSON := constants.EmptyJSON
 	if b, err := json.Marshal(fields); err == nil {
 		fieldsJSON = string(b)
 	}
 
 	runID := in.RunID
 	if runID == "" {
-		runID = "active"
+		runID = fallbackRunID
 	}
 
 	return CanonicalEvent{

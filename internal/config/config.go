@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bo/ascii/internal/constants"
 	"gopkg.in/yaml.v3"
 )
 
@@ -119,7 +120,7 @@ func Save(path string, cfg *Config) error {
 	if err != nil {
 		return fmt.Errorf("marshaling config: %w", err)
 	}
-	return os.WriteFile(path, data, 0644)
+	return os.WriteFile(path, data, constants.FilePerm)
 }
 
 // AddProcess adds a new process to the config after validation.

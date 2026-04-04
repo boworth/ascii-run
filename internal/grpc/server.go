@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sync"
 
+	"github.com/bo/ascii/internal/constants"
 	pb "github.com/bo/ascii/proto/logpb"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -21,7 +22,7 @@ const (
 // GRPCSocketPath returns the path to the gRPC unix socket.
 func GRPCSocketPath() string {
 	home, _ := os.UserHomeDir()
-	return filepath.Join(home, ".ascii", GRPCSocketName)
+	return filepath.Join(home, constants.AsciiDir, GRPCSocketName)
 }
 
 // LogRouter receives structured log entries and routes them to the correct process.
@@ -89,7 +90,7 @@ func processFromContext(ctx context.Context) string {
 	if !ok {
 		return ""
 	}
-	vals := md.Get("x-ascii-process")
+	vals := md.Get(constants.MetadataKeyProcess)
 	if len(vals) == 0 {
 		return ""
 	}

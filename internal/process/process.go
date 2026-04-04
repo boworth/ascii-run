@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/bo/ascii/internal/config"
+	"github.com/bo/ascii/internal/constants"
 	"github.com/bo/ascii/internal/delve"
 )
 
@@ -513,10 +514,10 @@ func (p *Process) writeRawLog(stream, text string) {
 	p.mu.Lock()
 	if p.rawLogFile == nil {
 		home, _ := os.UserHomeDir()
-		dir := filepath.Join(home, ".ascii", "logs")
-		os.MkdirAll(dir, 0755)
+		dir := filepath.Join(home, constants.AsciiDir, "logs")
+		os.MkdirAll(dir, constants.DirPerm)
 		p.rawLogPath = filepath.Join(dir, p.Name+".log")
-		f, err := os.OpenFile(p.rawLogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+		f, err := os.OpenFile(p.rawLogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, constants.FilePerm)
 		if err != nil {
 			p.mu.Unlock()
 			return // can't open log file, drop the line
@@ -526,7 +527,7 @@ func (p *Process) writeRawLog(stream, text string) {
 	f := p.rawLogFile
 	p.mu.Unlock()
 
-	line := fmt.Sprintf("%s [%s] %s\n", time.Now().Format("2006-01-02 15:04:05.000"), stream, text)
+	line := fmt.Sprintf("%s [%s] %s\n", time.Now().Format(constants.TimestampFormatMillis), stream, text)
 	f.WriteString(line)
 }
 

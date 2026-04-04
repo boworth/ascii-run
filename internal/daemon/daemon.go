@@ -25,7 +25,7 @@ import (
 )
 
 const (
-	AsciiDir    = ".ascii"
+	AsciiDir    = constants.AsciiDir
 	SocketName  = "ascii.sock"
 	PIDFileName = "ascii.pid"
 

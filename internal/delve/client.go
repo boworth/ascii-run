@@ -10,6 +10,18 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/bo/ascii/internal/constants"
+)
+
+const (
+	dlvSocketTimeout      = 10 * time.Second
+	dlvSocketPollInterval = 50 * time.Millisecond
+	dlvReadyDelay         = 100 * time.Millisecond
+	defaultMaxVarRecurse  = 1
+	defaultMaxStringLen   = 256
+	defaultMaxArrayValues = 64
+	defaultMaxStructFields = -1
 )
 
 // LoadConfig mirrors Delve's api.LoadConfig for controlling variable loading.
@@ -25,10 +37,10 @@ type LoadConfig struct {
 func DefaultLoadConfig() *LoadConfig {
 	return &LoadConfig{
 		FollowPointers:     true,
-		MaxVariableRecurse: 1,
-		MaxStringLen:       256,
-		MaxArrayValues:     64,
-		MaxStructFields:    -1,
+		MaxVariableRecurse: defaultMaxVarRecurse,
+		MaxStringLen:       defaultMaxStringLen,
+		MaxArrayValues:     defaultMaxArrayValues,
+		MaxStructFields:    defaultMaxStructFields,
 	}
 }
 
@@ -166,7 +178,7 @@ func StartSession(name, binaryPath string, args []string, workDir string, env []
 	}
 
 	home, _ := os.UserHomeDir()
-	sockPath := filepath.Join(home, ".ascii", fmt.Sprintf("delve-%s.sock", name))
+	sockPath := filepath.Join(home, constants.AsciiDir, fmt.Sprintf("delve-%s.sock", name))
 
 	// clean up stale socket
 	os.Remove(sockPath)
@@ -195,12 +207,12 @@ func StartSession(name, binaryPath string, args []string, workDir string, env []
 	}
 
 	// wait for socket to appear
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(dlvSocketTimeout)
 	for time.Now().Before(deadline) {
 		if _, err := os.Stat(sockPath); err == nil {
 			break
 		}
-		time.Sleep(50 * time.Millisecond)
+		time.Sleep(dlvSocketPollInterval)
 	}
 	if _, err := os.Stat(sockPath); err != nil {
 		cmd.Process.Kill()
@@ -209,7 +221,7 @@ func StartSession(name, binaryPath string, args []string, workDir string, env []
 	}
 
 	// small delay for dlv to be ready to accept
-	time.Sleep(100 * time.Millisecond)
+	time.Sleep(dlvReadyDelay)
 
 	conn, err := net.Dial("unix", sockPath)
 	if err != nil {
