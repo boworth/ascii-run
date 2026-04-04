@@ -251,7 +251,9 @@ func (c *Client) DlvCmd() *exec.Cmd {
 
 // OnTrace sets the callback for tracepoint events.
 func (c *Client) OnTrace(fn func(TraceEvent)) {
+	c.traceMu.Lock()
 	c.onTrace = fn
+	c.traceMu.Unlock()
 }
 
 // call sends a JSON-RPC request and returns the raw result.
@@ -452,7 +454,10 @@ func (c *Client) sendCommand(name string) (*DebuggerState, error) {
 }
 
 func (c *Client) handleTraceHit(state *DebuggerState) {
-	if c.onTrace == nil {
+	c.traceMu.Lock()
+	fn := c.onTrace
+	c.traceMu.Unlock()
+	if fn == nil {
 		return
 	}
 
@@ -490,7 +495,7 @@ func (c *Client) handleTraceHit(state *DebuggerState) {
 		})
 	}
 
-	c.onTrace(ev)
+	fn(ev)
 }
 
 func (c *Client) listFunctionArgs(state *DebuggerState) ([]Variable, error) {

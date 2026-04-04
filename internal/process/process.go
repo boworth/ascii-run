@@ -73,16 +73,34 @@ type LogLine struct {
 	Structured bool // true when entry came via gRPC, false for raw stdout/stderr capture
 }
 
-type Process struct {
+// Snapshot is a consistent, point-in-time view of mutable process fields.
+// Obtain one via Process.Info().
+type Snapshot struct {
 	Name      string
-	Config    *config.ProcessConfig
-	RunCmd    string // resolved run command (with profile/args applied)
 	State     State
 	PID       int
 	ExitCode  int
 	StartedAt time.Time
 	StoppedAt time.Time
 	Restarts  int
+	DebugMode bool
+	Lang      string
+	RunCmd    string
+}
+
+type Process struct {
+	Name   string
+	Config *config.ProcessConfig
+
+	// guarded by mu — use accessor methods or Info() from outside the package
+	runCmd    string // resolved run command (with profile/args applied)
+	state     State
+	pid       int
+	exitCode  int
+	startedAt time.Time
+	stoppedAt time.Time
+	restarts  int
+	debugMode bool
 
 	cmd         *exec.Cmd
 	waitDone    chan struct{}
@@ -98,15 +116,60 @@ type Process struct {
 	rawLogPath string
 
 	// debug mode (Delve)
-	DebugMode   bool
 	delveClient *delve.Client
+}
+
+// Info returns a consistent snapshot of the process's mutable status fields.
+func (p *Process) Info() Snapshot {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return Snapshot{
+		Name:      p.Name,
+		State:     p.state,
+		PID:       p.pid,
+		ExitCode:  p.exitCode,
+		StartedAt: p.startedAt,
+		StoppedAt: p.stoppedAt,
+		Restarts:  p.restarts,
+		DebugMode: p.debugMode,
+		Lang:      p.Config.Lang,
+		RunCmd:    p.runCmd,
+	}
+}
+
+// GetState returns the current process state.
+func (p *Process) GetState() State {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.state
+}
+
+// GetPID returns the current process PID.
+func (p *Process) GetPID() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.pid
+}
+
+// IsDebugMode returns whether the process is running under Delve.
+func (p *Process) IsDebugMode() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.debugMode
+}
+
+// SetRunCmd sets the resolved run command under the process lock.
+func (p *Process) SetRunCmd(cmd string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.runCmd = cmd
 }
 
 func New(name string, cfg *config.ProcessConfig) *Process {
 	return &Process{
 		Name:        name,
 		Config:      cfg,
-		State:       StateStopped,
+		state:       StateStopped,
 		logBuf:      make([]LogLine, maxLogLines),
 		subscribers: make(map[uint64]func(LogLine)),
 	}
@@ -180,12 +243,12 @@ func (p *Process) appendLine(line LogLine) {
 // Clears prior logs — each run starts fresh.
 func (p *Process) Build() error {
 	p.mu.Lock()
-	p.State = StateBuilding
+	p.state = StateBuilding
 	p.logHead = 0
 	p.logCount = 0
-	p.ExitCode = -1
-	p.PID = 0
-	p.Restarts = 0
+	p.exitCode = -1
+	p.pid = 0
+	p.restarts = 0
 	p.mu.Unlock()
 
 	p.appendLog("system", fmt.Sprintf("building: %s", p.Config.Build))
@@ -197,21 +260,21 @@ func (p *Process) Build() error {
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		p.mu.Lock()
-		p.State = StateStopped
+		p.state = StateStopped
 		p.mu.Unlock()
 		return fmt.Errorf("build stdout pipe: %w", err)
 	}
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
 		p.mu.Lock()
-		p.State = StateStopped
+		p.state = StateStopped
 		p.mu.Unlock()
 		return fmt.Errorf("build stderr pipe: %w", err)
 	}
 
 	if err := cmd.Start(); err != nil {
 		p.mu.Lock()
-		p.State = StateStopped
+		p.state = StateStopped
 		p.mu.Unlock()
 		p.appendLog("system", fmt.Sprintf("build failed: %v", err))
 		return fmt.Errorf("build start failed: %w", err)
@@ -233,7 +296,7 @@ func (p *Process) Build() error {
 
 	if err != nil {
 		p.mu.Lock()
-		p.State = StateStopped
+		p.state = StateStopped
 		p.mu.Unlock()
 		p.appendLog("system", fmt.Sprintf("build failed: %v", err))
 		return fmt.Errorf("build failed: %w", err)
@@ -246,13 +309,13 @@ func (p *Process) Build() error {
 // Start spawns the process. Call Build() first if needed.
 func (p *Process) Start() error {
 	p.mu.Lock()
-	if p.State == StateRunning {
+	if p.state == StateRunning {
 		p.mu.Unlock()
 		return fmt.Errorf("process %s is already running", p.Name)
 	}
+	runCmd := p.runCmd
 	p.mu.Unlock()
 
-	runCmd := p.RunCmd
 	if runCmd == "" {
 		runCmd = p.Config.Run
 	}
@@ -275,7 +338,7 @@ func (p *Process) Start() error {
 
 	if err := cmd.Start(); err != nil {
 		p.mu.Lock()
-		p.State = StateStopped
+		p.state = StateStopped
 		p.mu.Unlock()
 		return fmt.Errorf("start failed: %w", err)
 	}
@@ -283,13 +346,14 @@ func (p *Process) Start() error {
 	p.mu.Lock()
 	p.cmd = cmd
 	p.waitDone = make(chan struct{})
-	p.PID = cmd.Process.Pid
-	p.State = StateRunning
-	p.StartedAt = time.Now()
-	p.ExitCode = -1
+	p.pid = cmd.Process.Pid
+	p.state = StateRunning
+	p.startedAt = time.Now()
+	p.exitCode = -1
+	pid := p.pid
 	p.mu.Unlock()
 
-	p.appendLog("system", fmt.Sprintf("started (pid %d)", p.PID))
+	p.appendLog("system", fmt.Sprintf("started (pid %d)", pid))
 
 	// capture stdout/stderr in background
 	go p.captureStream("stdout", bufio.NewScanner(stdout))
@@ -305,7 +369,7 @@ func (p *Process) Start() error {
 // The run command must resolve to a direct binary path, not a shell/make command.
 func (p *Process) StartDebug() error {
 	p.mu.Lock()
-	if p.State == StateRunning {
+	if p.state == StateRunning {
 		p.mu.Unlock()
 		return fmt.Errorf("process %s is already running", p.Name)
 	}
@@ -339,15 +403,15 @@ func (p *Process) StartDebug() error {
 
 	p.mu.Lock()
 	p.delveClient = client
-	p.DebugMode = true
-	p.PID = client.TargetPID()
-	p.State = StateRunning
-	p.StartedAt = time.Now()
-	p.ExitCode = -1
+	p.debugMode = true
+	p.pid = client.TargetPID()
+	p.state = StateRunning
+	p.startedAt = time.Now()
+	p.exitCode = -1
 	p.waitDone = make(chan struct{})
 	p.mu.Unlock()
 
-	p.appendLog("system", fmt.Sprintf("started in debug mode (pid %d, dlv pid %d)", p.PID, client.DlvCmd().Process.Pid))
+	p.appendLog("system", fmt.Sprintf("started in debug mode (pid %d, dlv pid %d)", client.TargetPID(), client.DlvCmd().Process.Pid))
 
 	// wire trace callback
 	client.OnTrace(func(ev delve.TraceEvent) {
@@ -378,9 +442,9 @@ func (p *Process) StartDebug() error {
 	go func() {
 		defer func() {
 			p.mu.Lock()
-			if p.State == StateRunning {
-				p.State = StateStopped
-				p.StoppedAt = time.Now()
+			if p.state == StateRunning {
+				p.state = StateStopped
+				p.stoppedAt = time.Now()
 			}
 			close(p.waitDone)
 			p.mu.Unlock()
@@ -399,7 +463,9 @@ func (p *Process) StartDebug() error {
 // resolveDebugBinary extracts the binary path and args from the run command.
 // Returns empty string if the command can't be resolved to a direct binary.
 func (p *Process) resolveDebugBinary() (string, []string) {
-	runCmd := p.RunCmd
+	p.mu.Lock()
+	runCmd := p.runCmd
+	p.mu.Unlock()
 	if runCmd == "" {
 		runCmd = p.Config.Run
 	}
@@ -485,22 +551,22 @@ func (p *Process) waitForExit(cmd *exec.Cmd) {
 	err := cmd.Wait()
 
 	p.mu.Lock()
-	p.StoppedAt = time.Now()
+	p.stoppedAt = time.Now()
 	if err != nil {
 		if exitErr, ok := err.(*exec.ExitError); ok {
-			p.ExitCode = exitErr.ExitCode()
+			p.exitCode = exitErr.ExitCode()
 		}
-		if p.State != StateStopping {
-			p.State = StateCrashed
+		if p.state != StateStopping {
+			p.state = StateCrashed
 		} else {
-			p.State = StateStopped
+			p.state = StateStopped
 		}
 	} else {
-		p.ExitCode = 0
-		p.State = StateStopped
+		p.exitCode = 0
+		p.state = StateStopped
 	}
-	state := p.State
-	code := p.ExitCode
+	state := p.state
+	code := p.exitCode
 	if p.waitDone != nil {
 		close(p.waitDone)
 		p.waitDone = nil
@@ -514,15 +580,15 @@ func (p *Process) waitForExit(cmd *exec.Cmd) {
 // Stop sends SIGTERM and waits up to StopTimeout, then SIGKILL.
 func (p *Process) Stop() error {
 	p.mu.Lock()
-	if p.State != StateRunning {
+	if p.state != StateRunning {
 		p.mu.Unlock()
-		return fmt.Errorf("process %s is not running (state: %s)", p.Name, p.State)
+		return fmt.Errorf("process %s is not running (state: %s)", p.Name, p.state)
 	}
-	p.State = StateStopping
+	p.state = StateStopping
 	cmd := p.cmd
 	done := p.waitDone
 	timeout := p.Config.StopTimeout
-	debugMode := p.DebugMode
+	debugMode := p.debugMode
 	dc := p.delveClient
 	p.mu.Unlock()
 
@@ -531,7 +597,7 @@ func (p *Process) Stop() error {
 		dc.Close()
 		p.mu.Lock()
 		p.delveClient = nil
-		p.DebugMode = false
+		p.debugMode = false
 		p.mu.Unlock()
 		if done != nil {
 			select {
@@ -565,8 +631,8 @@ func (p *Process) Stop() error {
 // Restart does stop + build + start.
 func (p *Process) Restart() error {
 	p.mu.Lock()
-	wasRunning := p.State == StateRunning
-	p.Restarts++
+	wasRunning := p.state == StateRunning
+	p.restarts++
 	p.mu.Unlock()
 
 	if wasRunning {

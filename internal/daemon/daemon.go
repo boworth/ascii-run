@@ -150,7 +150,7 @@ func (d *Daemon) RouteLog(pid int, processName string, entry *pb.LogEntry) {
 		target = d.pidIndex[pid]
 		if target == nil {
 			for _, p := range d.processes {
-				if p.PID == pid {
+				if p.GetPID() == pid {
 					target = p
 					d.pidIndex[pid] = p
 					break
@@ -222,7 +222,7 @@ func (d *Daemon) RouteLog(pid int, processName string, entry *pb.LogEntry) {
 		d.ingestor.Ingest(store.Input{
 			RunID:       runID,
 			ProcessName: target.Name,
-			ProcessPID:  target.PID,
+			ProcessPID:  target.GetPID(),
 			Entry:       entry,
 			ReceivedAt:  time.Now(),
 		})
@@ -305,19 +305,12 @@ func (d *Daemon) Shutdown() {
 		if d.grpcServer != nil {
 			d.grpcServer.Stop()
 		}
-		if d.ingestor != nil {
-			d.ingestor.Stop()
-		}
-		if d.dbSink != nil {
-			_ = d.dbSink.Close()
-			d.dbSink = nil
-		}
 
 		// stop all running processes
 		d.mu.Lock()
 		var wg sync.WaitGroup
 		for _, p := range d.processes {
-			if p.State == process.StateRunning {
+			if p.GetState() == process.StateRunning {
 				wg.Add(1)
 				go func(p *process.Process) {
 					defer wg.Done()
@@ -333,6 +326,7 @@ func (d *Daemon) Shutdown() {
 		d.mu.Unlock()
 		wg.Wait()
 
+		// finalize runs while DB is still open
 		if d.ingestor != nil {
 			for name, runID := range runs {
 				if runID == "" {
@@ -345,6 +339,14 @@ func (d *Daemon) Shutdown() {
 					Status:      "stopped",
 				})
 			}
+		}
+
+		if d.ingestor != nil {
+			d.ingestor.Stop()
+		}
+		if d.dbSink != nil {
+			_ = d.dbSink.Close()
+			d.dbSink = nil
 		}
 
 		if d.listener != nil {
@@ -429,7 +431,7 @@ func (d *Daemon) handleAttach(conn net.Conn, name string) {
 	}
 
 	// send OK header so client knows we're streaming
-	writeResponse(conn, Response{OK: true, Data: map[string]string{"state": p.State.String()}})
+	writeResponse(conn, Response{OK: true, Data: map[string]string{"state": p.GetState().String()}})
 
 	encoder := json.NewEncoder(conn)
 
@@ -485,7 +487,7 @@ func (d *Daemon) cmdRun(name string, profile string, extraArgs []string, debug b
 	}
 
 	// resolve the run command with profile/args
-	p.RunCmd = p.Config.ResolveRunCmd(profile, extraArgs)
+	p.SetRunCmd(p.Config.ResolveRunCmd(profile, extraArgs))
 
 	// ghost detection
 	ghostPID, _ := process.FindGhostPID(p.Config)
@@ -513,9 +515,10 @@ func (d *Daemon) cmdRun(name string, profile string, extraArgs []string, debug b
 		return Response{OK: false, Error: startErr.Error()}
 	}
 
+	pid := p.GetPID()
 	runID := newRunID(name)
 	d.mu.Lock()
-	d.pidIndex[p.PID] = p
+	d.pidIndex[pid] = p
 	d.runIDs[name] = runID
 	d.mu.Unlock()
 
@@ -528,14 +531,14 @@ func (d *Daemon) cmdRun(name string, profile string, extraArgs []string, debug b
 		}); err != nil {
 			_ = p.Stop()
 			d.mu.Lock()
-			delete(d.pidIndex, p.PID)
+			delete(d.pidIndex, pid)
 			delete(d.runIDs, name)
 			d.mu.Unlock()
 			return Response{OK: false, Error: fmt.Sprintf("failed to initialize run store: %v", err)}
 		}
 	}
 
-	return Response{OK: true, Data: map[string]interface{}{"pid": p.PID, "run_id": runID}}
+	return Response{OK: true, Data: map[string]interface{}{"pid": pid, "run_id": runID}}
 }
 
 func (d *Daemon) cmdStop(name string) Response {
@@ -546,7 +549,7 @@ func (d *Daemon) cmdStop(name string) Response {
 		return Response{OK: false, Error: fmt.Sprintf("unknown process: %s", name)}
 	}
 
-	pid := p.PID
+	pid := p.GetPID()
 	if err := p.Stop(); err != nil {
 		return Response{OK: false, Error: err.Error()}
 	}
@@ -580,17 +583,33 @@ func (d *Daemon) cmdRestart(name string) Response {
 		return Response{OK: false, Error: fmt.Sprintf("unknown process: %s", name)}
 	}
 
-	oldPID := p.PID
+	oldPID := p.GetPID()
+
+	d.mu.Lock()
+	oldRunID := d.runIDs[name]
+	d.mu.Unlock()
+
 	if err := p.Restart(); err != nil {
 		return Response{OK: false, Error: err.Error()}
 	}
 
+	// end the old run before starting a new one
+	if d.ingestor != nil && oldRunID != "" {
+		_ = d.ingestor.EndRun(store.RunMeta{
+			RunID:       oldRunID,
+			ProcessName: name,
+			EndedAt:     time.Now(),
+			Status:      "stopped",
+		})
+	}
+
+	newPID := p.GetPID()
 	runID := newRunID(name)
 	d.mu.Lock()
 	if oldPID > 0 {
 		delete(d.pidIndex, oldPID)
 	}
-	d.pidIndex[p.PID] = p
+	d.pidIndex[newPID] = p
 	d.runIDs[name] = runID
 	d.mu.Unlock()
 
@@ -602,33 +621,39 @@ func (d *Daemon) cmdRestart(name string) Response {
 			Status:      "running",
 		}); err != nil {
 			_ = p.Stop()
+			curPID := p.GetPID()
 			d.mu.Lock()
-			delete(d.pidIndex, p.PID)
+			delete(d.pidIndex, curPID)
 			delete(d.runIDs, name)
 			d.mu.Unlock()
 			return Response{OK: false, Error: fmt.Sprintf("failed to initialize run store after restart: %v", err)}
 		}
 	}
 
-	return Response{OK: true, Data: map[string]interface{}{"pid": p.PID, "run_id": runID}}
+	return Response{OK: true, Data: map[string]interface{}{"pid": newPID, "run_id": runID}}
 }
 
 func (d *Daemon) cmdStatus() Response {
 	d.mu.Lock()
-	defer d.mu.Unlock()
+	procs := make([]*process.Process, 0, len(d.processes))
+	for _, p := range d.processes {
+		procs = append(procs, p)
+	}
+	d.mu.Unlock()
 
-	infos := make([]ProcessInfo, 0, len(d.processes))
-	for name, p := range d.processes {
+	infos := make([]ProcessInfo, 0, len(procs))
+	for _, p := range procs {
+		snap := p.Info()
 		info := ProcessInfo{
-			Name:     name,
-			State:    p.State.String(),
-			PID:      p.PID,
-			Lang:     p.Config.Lang,
-			ExitCode: p.ExitCode,
-			Restarts: p.Restarts,
+			Name:     snap.Name,
+			State:    snap.State.String(),
+			PID:      snap.PID,
+			Lang:     snap.Lang,
+			ExitCode: snap.ExitCode,
+			Restarts: snap.Restarts,
 		}
-		if !p.StartedAt.IsZero() {
-			info.StartedAt = p.StartedAt.Format("15:04:05")
+		if !snap.StartedAt.IsZero() {
+			info.StartedAt = snap.StartedAt.Format("15:04:05")
 		}
 		infos = append(infos, info)
 	}
@@ -644,16 +669,17 @@ func (d *Daemon) cmdStatusOne(name string) Response {
 		return Response{OK: false, Error: fmt.Sprintf("unknown process: %s", name)}
 	}
 
+	snap := p.Info()
 	info := ProcessInfo{
-		Name:     name,
-		State:    p.State.String(),
-		PID:      p.PID,
-		Lang:     p.Config.Lang,
-		ExitCode: p.ExitCode,
-		Restarts: p.Restarts,
+		Name:     snap.Name,
+		State:    snap.State.String(),
+		PID:      snap.PID,
+		Lang:     snap.Lang,
+		ExitCode: snap.ExitCode,
+		Restarts: snap.Restarts,
 	}
-	if !p.StartedAt.IsZero() {
-		info.StartedAt = p.StartedAt.Format("15:04:05")
+	if !snap.StartedAt.IsZero() {
+		info.StartedAt = snap.StartedAt.Format("15:04:05")
 	}
 
 	return Response{OK: true, Data: info}
@@ -683,7 +709,7 @@ func (d *Daemon) cmdReload() Response {
 			d.processes[name] = process.New(name, pcfg)
 		} else {
 			// update config for existing process (only if stopped)
-			if d.processes[name].State == process.StateStopped {
+			if d.processes[name].GetState() == process.StateStopped {
 				d.processes[name].Config = pcfg
 			}
 		}
@@ -691,8 +717,9 @@ func (d *Daemon) cmdReload() Response {
 	// refresh PID index for currently running processes
 	d.pidIndex = make(map[int]*process.Process)
 	for _, p := range d.processes {
-		if p.PID > 0 && p.State == process.StateRunning {
-			d.pidIndex[p.PID] = p
+		snap := p.Info()
+		if snap.PID > 0 && snap.State == process.StateRunning {
+			d.pidIndex[snap.PID] = p
 		}
 	}
 	for name := range d.runIDs {
@@ -731,7 +758,7 @@ func (d *Daemon) cmdTraceSet(name, funcName string) Response {
 	if !ok {
 		return Response{OK: false, Error: fmt.Sprintf("unknown process: %s", name)}
 	}
-	if !p.DebugMode {
+	if !p.IsDebugMode() {
 		return Response{OK: false, Error: fmt.Sprintf("process %s is not in debug mode (use: ascii run --debug %s)", name, name)}
 	}
 	dc := p.DelveClient()
@@ -752,7 +779,7 @@ func (d *Daemon) cmdTraceList(name string) Response {
 	if !ok {
 		return Response{OK: false, Error: fmt.Sprintf("unknown process: %s", name)}
 	}
-	if !p.DebugMode {
+	if !p.IsDebugMode() {
 		return Response{OK: false, Error: fmt.Sprintf("process %s is not in debug mode", name)}
 	}
 	dc := p.DelveClient()
@@ -781,7 +808,7 @@ func (d *Daemon) cmdTraceClear(name, idStr string) Response {
 	if !ok {
 		return Response{OK: false, Error: fmt.Sprintf("unknown process: %s", name)}
 	}
-	if !p.DebugMode {
+	if !p.IsDebugMode() {
 		return Response{OK: false, Error: fmt.Sprintf("process %s is not in debug mode", name)}
 	}
 	dc := p.DelveClient()
