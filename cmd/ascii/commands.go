@@ -19,15 +19,68 @@ import (
 	querysvc "github.com/bo/ascii/internal/query"
 )
 
+// argScanner is a lightweight positional argument consumer for manual CLI flag parsing.
+// It replaces the manual i++/closure pattern in flag loops.
+type argScanner struct {
+	args    []string
+	pos     int
+	cmd     string // command name for error messages
+	process string // process name for error messages
+}
+
+func newArgScanner(args []string, cmd, processName string) *argScanner {
+	return &argScanner{args: args, cmd: cmd, process: processName}
+}
+
+func (s *argScanner) done() bool { return s.pos >= len(s.args) }
+
+func (s *argScanner) peek() string {
+	if s.done() {
+		return ""
+	}
+	return s.args[s.pos]
+}
+
+func (s *argScanner) next() string {
+	v := s.peek()
+	s.pos++
+	return v
+}
+
+// nextValue consumes the next argument as the value for a named flag.
+// Exits with an error if there are no more arguments.
+func (s *argScanner) nextValue(flag string) string {
+	if s.done() {
+		exitWithCmdError(s.cmd, s.process, fmt.Sprintf("missing value for %s", flag))
+	}
+	return s.next()
+}
+
+func (s *argScanner) nextDuration(flag string) time.Duration {
+	raw := s.nextValue(flag)
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		exitWithCmdError(s.cmd, s.process, fmt.Sprintf("invalid duration for %s: %v", flag, err))
+	}
+	return d
+}
+
+func (s *argScanner) nextInt(flag string) int {
+	raw := s.nextValue(flag)
+	n, err := strconv.Atoi(raw)
+	if err != nil {
+		exitWithCmdError(s.cmd, s.process, fmt.Sprintf("invalid integer for %s: %v", flag, err))
+	}
+	return n
+}
+
 func cmdRun(name, profile string, extraArgs []string, debug bool) {
-	resp := sendCmd(daemon.Request{Cmd: "run", Name: name, Profile: profile, Args: extraArgs, Debug: debug})
+	resp := sendCmd(daemon.Request{Cmd: daemon.CmdRun, Name: name, Profile: profile, Args: extraArgs, Debug: debug})
 	if !resp.OK {
 		fmt.Fprintf(os.Stderr, "error: %s\n", resp.Error)
-		// check for ghost process
 		if data, ok := resp.Data.(map[string]interface{}); ok {
-			if pid, ok := data["ghost_pid"]; ok {
+			if _, hasGhost := data["ghost_pid"]; hasGhost {
 				fmt.Fprintf(os.Stderr, "\nTo kill the ghost process: ascii kill-ghost %s\n", name)
-				_ = pid
 			}
 		}
 		os.Exit(1)
@@ -37,51 +90,8 @@ func cmdRun(name, profile string, extraArgs []string, debug bool) {
 	}
 }
 
-func cmdTraceSet(name, funcName string) {
-	resp := sendCmd(daemon.Request{Cmd: "trace_set", Name: name, Args: []string{funcName}})
-	if !resp.OK {
-		fmt.Fprintf(os.Stderr, "error: %s\n", resp.Error)
-		os.Exit(1)
-	}
-	if data, ok := resp.Data.(map[string]interface{}); ok {
-		fmt.Printf("tracepoint set: id=%v func=%v\n", data["id"], data["func"])
-	}
-}
-
-func cmdTraceList(name string) {
-	resp := sendCmd(daemon.Request{Cmd: "trace_list", Name: name})
-	if !resp.OK {
-		fmt.Fprintf(os.Stderr, "error: %s\n", resp.Error)
-		os.Exit(1)
-	}
-	if data, ok := resp.Data.([]interface{}); ok {
-		if len(data) == 0 {
-			fmt.Println("no active tracepoints")
-			return
-		}
-		for _, item := range data {
-			if tp, ok := item.(map[string]interface{}); ok {
-				fmt.Printf("  id=%-4v func=%-40v hits=%v\n", tp["id"], tp["func"], tp["hit_count"])
-			}
-		}
-	}
-}
-
-func cmdTraceClear(name, id string) {
-	resp := sendCmd(daemon.Request{Cmd: "trace_clear", Name: name, Args: []string{id}})
-	if !resp.OK {
-		fmt.Fprintf(os.Stderr, "error: %s\n", resp.Error)
-		os.Exit(1)
-	}
-	if id == constants.TraceClearAll {
-		fmt.Println("all tracepoints cleared")
-	} else {
-		fmt.Printf("tracepoint %s cleared\n", id)
-	}
-}
-
 func cmdStop(name string) {
-	resp := sendCmd(daemon.Request{Cmd: "stop", Name: name})
+	resp := sendCmd(daemon.Request{Cmd: daemon.CmdStop, Name: name})
 	if !resp.OK {
 		fmt.Fprintf(os.Stderr, "error: %s\n", resp.Error)
 		os.Exit(1)
@@ -90,7 +100,7 @@ func cmdStop(name string) {
 }
 
 func cmdRestart(name string) {
-	resp := sendCmd(daemon.Request{Cmd: "restart", Name: name})
+	resp := sendCmd(daemon.Request{Cmd: daemon.CmdRestart, Name: name})
 	if !resp.OK {
 		fmt.Fprintf(os.Stderr, "error: %s\n", resp.Error)
 		os.Exit(1)
@@ -104,12 +114,10 @@ func cmdStatus() {
 	if !daemon.IsRunning() {
 		exitWithCmdError("status", "", "daemon is not running")
 	}
-
-	resp := sendCmd(daemon.Request{Cmd: "status"})
+	resp := sendCmd(daemon.Request{Cmd: daemon.CmdStatus})
 	if !resp.OK {
 		exitWithCmdError("status", "", resp.Error)
 	}
-
 	printJSON(map[string]any{"processes": resp.Data})
 }
 
@@ -117,16 +125,14 @@ func cmdMetrics() {
 	if !daemon.IsRunning() {
 		exitWithCmdError("metrics", "", "daemon is not running")
 	}
-
-	resp := sendCmd(daemon.Request{Cmd: "metrics"})
+	resp := sendCmd(daemon.Request{Cmd: daemon.CmdMetrics})
 	if !resp.OK {
 		exitWithCmdError("metrics", "", resp.Error)
 	}
-
 	printJSON(map[string]any{"processes": map[string]any{"daemon": resp.Data}})
 }
 
-func cmdLogs(name string, args []string) {
+func cmdLogs(name string, rawArgs []string) {
 	svc, err := querysvc.NewDuckDBService(daemon.AgentStorePath())
 	if err != nil {
 		exitWithCmdError("logs", name, err.Error())
@@ -147,72 +153,52 @@ func cmdLogs(name string, args []string) {
 		diffWindow time.Duration
 	)
 
-	for i := 0; i < len(args); i++ {
-		a := args[i]
-		next := func() string {
-			if i+1 >= len(args) {
-				exitWithCmdError("logs", name, fmt.Sprintf("missing value for %s", a))
-			}
-			i++
-			return args[i]
-		}
-		switch a {
+	scanner := newArgScanner(rawArgs, "logs", name)
+	for !scanner.done() {
+		switch flag := scanner.next(); flag {
 		case "--level":
-			levels = splitCSV(next())
+			levels = splitCSV(scanner.nextValue(flag))
 		case "--component":
-			components = splitCSV(next())
+			components = splitCSV(scanner.nextValue(flag))
 		case "--func":
-			sourceFunc = next()
+			sourceFunc = scanner.nextValue(flag)
 		case "--search":
-			search = next()
+			search = scanner.nextValue(flag)
 		case "--last":
-			d, err := time.ParseDuration(next())
-			if err != nil {
-				exitWithCmdError("logs", name, err.Error())
-			}
-			since = time.Now().Add(-d)
+			since = time.Now().Add(-scanner.nextDuration(flag))
 		case "--limit":
-			n, err := strconv.Atoi(next())
-			if err != nil {
-				exitWithCmdError("logs", name, err.Error())
-			}
-			limit = n
+			limit = scanner.nextInt(flag)
 		case "--inspect":
-			inspectKey = next()
+			inspectKey = scanner.nextValue(flag)
 		case "--around":
-			aroundKey = next()
+			aroundKey = scanner.nextValue(flag)
 		case "--diff":
 			diff = true
 		case "--diff-run":
-			diffRun = next()
+			diffRun = scanner.nextValue(flag)
 		case "--diff-window":
-			d, err := time.ParseDuration(next())
-			if err != nil {
-				exitWithCmdError("logs", name, err.Error())
-			}
-			diffWindow = d
+			diffWindow = scanner.nextDuration(flag)
 		default:
-			exitWithCmdError("logs", name, fmt.Sprintf("unknown flag %s", a))
+			exitWithCmdError("logs", name, fmt.Sprintf("unknown flag %s", flag))
 		}
 	}
 
-	if inspectKey != "" {
+	switch {
+	case inspectKey != "":
 		res, err := svc.LogsInspect(querysvc.LogsInspectRequest{ProcessName: name, DedupKey: inspectKey, Limit: limit})
 		if err != nil {
 			exitWithCmdError("logs", name, err.Error())
 		}
 		printJSON(res)
-		return
-	}
-	if aroundKey != "" {
+
+	case aroundKey != "":
 		res, err := svc.LogsAround(querysvc.LogsAroundRequest{ProcessName: name, DedupKey: aroundKey})
 		if err != nil {
 			exitWithCmdError("logs", name, err.Error())
 		}
 		printJSON(res)
-		return
-	}
-	if diffWindow > 0 {
+
+	case diffWindow > 0:
 		if len(components) == 0 {
 			exitWithCmdError("logs", name, "--diff-window requires --component")
 		}
@@ -221,9 +207,8 @@ func cmdLogs(name string, args []string) {
 			exitWithCmdError("logs", name, err.Error())
 		}
 		printJSON(res)
-		return
-	}
-	if diff {
+
+	case diff:
 		if len(components) == 0 {
 			exitWithCmdError("logs", name, "--diff requires --component")
 		}
@@ -232,25 +217,25 @@ func cmdLogs(name string, args []string) {
 			exitWithCmdError("logs", name, err.Error())
 		}
 		printJSON(res)
-		return
-	}
 
-	res, err := svc.LogsAggregated(querysvc.LogsAggregatedRequest{
-		ProcessName: name,
-		Levels:      levels,
-		Components:  components,
-		SourceFunc:  sourceFunc,
-		Search:      search,
-		Since:       since,
-		Limit:       limit,
-	})
-	if err != nil {
-		exitWithCmdError("logs", name, err.Error())
+	default:
+		res, err := svc.LogsAggregated(querysvc.LogsAggregatedRequest{
+			ProcessName: name,
+			Levels:      levels,
+			Components:  components,
+			SourceFunc:  sourceFunc,
+			Search:      search,
+			Since:       since,
+			Limit:       limit,
+		})
+		if err != nil {
+			exitWithCmdError("logs", name, err.Error())
+		}
+		printJSON(res)
 	}
-	printJSON(res)
 }
 
-func cmdProfile(name string, args []string) {
+func cmdProfile(name string, rawArgs []string) {
 	svc, err := querysvc.NewDuckDBService(daemon.AgentStorePath())
 	if err != nil {
 		exitWithCmdError("profile", name, err.Error())
@@ -266,38 +251,23 @@ func cmdProfile(name string, args []string) {
 		diffRun    string
 	)
 
-	for i := 0; i < len(args); i++ {
-		a := args[i]
-		next := func() string {
-			if i+1 >= len(args) {
-				exitWithCmdError("profile", name, fmt.Sprintf("missing value for %s", a))
-			}
-			i++
-			return args[i]
-		}
-		switch a {
+	scanner := newArgScanner(rawArgs, "profile", name)
+	for !scanner.done() {
+		switch flag := scanner.next(); flag {
 		case "--func":
-			sourceFunc = next()
+			sourceFunc = scanner.nextValue(flag)
 		case "--sort":
-			sortBy = next()
+			sortBy = scanner.nextValue(flag)
 		case "--last":
-			d, err := time.ParseDuration(next())
-			if err != nil {
-				exitWithCmdError("profile", name, err.Error())
-			}
-			since = time.Now().Add(-d)
+			since = time.Now().Add(-scanner.nextDuration(flag))
 		case "--limit":
-			n, err := strconv.Atoi(next())
-			if err != nil {
-				exitWithCmdError("profile", name, err.Error())
-			}
-			limit = n
+			limit = scanner.nextInt(flag)
 		case "--diff":
 			diff = true
 		case "--diff-run":
-			diffRun = next()
+			diffRun = scanner.nextValue(flag)
 		default:
-			exitWithCmdError("profile", name, fmt.Sprintf("unknown flag %s", a))
+			exitWithCmdError("profile", name, fmt.Sprintf("unknown flag %s", flag))
 		}
 	}
 
@@ -317,6 +287,49 @@ func cmdProfile(name string, args []string) {
 	printJSON(res)
 }
 
+func cmdTraceSet(name, funcName string) {
+	resp := sendCmd(daemon.Request{Cmd: daemon.CmdTraceSet, Name: name, Args: []string{funcName}})
+	if !resp.OK {
+		fmt.Fprintf(os.Stderr, "error: %s\n", resp.Error)
+		os.Exit(1)
+	}
+	if data, ok := resp.Data.(map[string]interface{}); ok {
+		fmt.Printf("tracepoint set: id=%v func=%v\n", data["id"], data["func"])
+	}
+}
+
+func cmdTraceList(name string) {
+	resp := sendCmd(daemon.Request{Cmd: daemon.CmdTraceList, Name: name})
+	if !resp.OK {
+		fmt.Fprintf(os.Stderr, "error: %s\n", resp.Error)
+		os.Exit(1)
+	}
+	if data, ok := resp.Data.([]interface{}); ok {
+		if len(data) == 0 {
+			fmt.Println("no active tracepoints")
+			return
+		}
+		for _, item := range data {
+			if tp, ok := item.(map[string]interface{}); ok {
+				fmt.Printf("  id=%-4v func=%-40v hits=%v\n", tp["id"], tp["func"], tp["hit_count"])
+			}
+		}
+	}
+}
+
+func cmdTraceClear(name, id string) {
+	resp := sendCmd(daemon.Request{Cmd: daemon.CmdTraceClear, Name: name, Args: []string{id}})
+	if !resp.OK {
+		fmt.Fprintf(os.Stderr, "error: %s\n", resp.Error)
+		os.Exit(1)
+	}
+	if id == constants.TraceClearAll {
+		fmt.Println("all tracepoints cleared")
+	} else {
+		fmt.Printf("tracepoint %s cleared\n", id)
+	}
+}
+
 func cmdMCP() {
 	svc, err := querysvc.NewDuckDBService(daemon.AgentStorePath())
 	if err != nil {
@@ -333,7 +346,6 @@ func cmdMCP() {
 }
 
 func cmdKillGhost(name string) {
-	// need to find the ghost first
 	cwd, _ := os.Getwd()
 	cfgPath, err := config.FindConfigPath(cwd)
 	if err != nil {
@@ -345,6 +357,7 @@ func cmdKillGhost(name string) {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
 	}
+
 	pcfg, ok := cfg.Processes[name]
 	if !ok {
 		fmt.Fprintf(os.Stderr, "unknown process: %s\n", name)
@@ -376,53 +389,24 @@ func cmdAdd(path string) {
 	cwd, _ := os.Getwd()
 	cfgPath, err := config.FindConfigPath(cwd)
 	if err != nil {
-		// no config exists yet — create one in cwd
 		cfgPath = filepath.Join(cwd, config.ConfigFileName)
 	}
 
 	cfg, err := config.Load(cfgPath)
 	if err != nil {
-		// new config
 		cfg = &config.Config{Processes: make(map[string]*config.ProcessConfig)}
 	}
 
-	// resolve path
 	absPath, err := filepath.Abs(path)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "invalid path: %v\n", err)
 		os.Exit(1)
 	}
 
-	// check if Makefile exists at this path
 	if _, err := os.Stat(filepath.Join(absPath, "Makefile")); err != nil {
-		// no Makefile here — check for subdirectories with Makefiles
-		subs := findMakefileDirs(absPath)
-		if len(subs) == 0 {
-			fmt.Fprintf(os.Stderr, "error: no Makefile found at %s\n", absPath)
-			fmt.Fprintf(os.Stderr, "\nascii requires a Makefile with 'build' and 'run' targets.\n")
-			fmt.Fprintf(os.Stderr, "Either add a Makefile to this directory or specify a path:\n")
-			fmt.Fprintf(os.Stderr, "  ascii add <path-to-project>\n")
-			os.Exit(1)
-		}
-		if len(subs) == 1 {
-			// one subdirectory found — use it
-			absPath = subs[0]
-			fmt.Printf("found Makefile at %s\n", absPath)
-		} else {
-			fmt.Fprintf(os.Stderr, "error: no Makefile in current directory, but found %d projects nearby:\n\n", len(subs))
-			for _, s := range subs {
-				rel, _ := filepath.Rel(absPath, s)
-				if rel == "" {
-					rel = s
-				}
-				fmt.Fprintf(os.Stderr, "  ascii add %s\n", rel)
-			}
-			fmt.Fprintf(os.Stderr, "\nSpecify which one to add.\n")
-			os.Exit(1)
-		}
+		absPath = resolveMakefileDir(absPath)
 	}
 
-	// use directory name as process name
 	name := filepath.Base(absPath)
 	proc := &config.ProcessConfig{Path: absPath}
 
@@ -430,7 +414,6 @@ func cmdAdd(path string) {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
 	}
-
 	if err := config.Save(cfgPath, cfg); err != nil {
 		fmt.Fprintf(os.Stderr, "error saving config: %v\n", err)
 		os.Exit(1)
@@ -439,10 +422,38 @@ func cmdAdd(path string) {
 	fmt.Printf("added %s (%s, lang: %s)\n", name, absPath, proc.Lang)
 	fmt.Printf("config: %s\n", cfgPath)
 
-	// tell daemon to reload if running
 	if daemon.IsRunning() {
-		daemon.SendRequest(daemon.Request{Cmd: "reload"})
+		_, _ = daemon.SendRequest(daemon.Request{Cmd: daemon.CmdReload})
 	}
+}
+
+// resolveMakefileDir finds a unique subdirectory containing a Makefile.
+// Exits with an error if none or multiple are found.
+func resolveMakefileDir(baseDir string) string {
+	subs := findMakefileDirs(baseDir)
+	switch len(subs) {
+	case 0:
+		fmt.Fprintf(os.Stderr, "error: no Makefile found at %s\n", baseDir)
+		fmt.Fprintf(os.Stderr, "\nascii requires a Makefile with 'build' and 'run' targets.\n")
+		fmt.Fprintf(os.Stderr, "Either add a Makefile to this directory or specify a path:\n")
+		fmt.Fprintf(os.Stderr, "  ascii add <path-to-project>\n")
+		os.Exit(1)
+	case 1:
+		fmt.Printf("found Makefile at %s\n", subs[0])
+		return subs[0]
+	default:
+		fmt.Fprintf(os.Stderr, "error: no Makefile in current directory, but found %d projects nearby:\n\n", len(subs))
+		for _, s := range subs {
+			rel, _ := filepath.Rel(baseDir, s)
+			if rel == "" {
+				rel = s
+			}
+			fmt.Fprintf(os.Stderr, "  ascii add %s\n", rel)
+		}
+		fmt.Fprintf(os.Stderr, "\nSpecify which one to add.\n")
+		os.Exit(1)
+	}
+	panic("unreachable")
 }
 
 func cmdList() {
@@ -476,112 +487,130 @@ func cmdAttach(name string) {
 		os.Exit(1)
 	}
 
-	// connect to daemon
+	conn, reader := dialAndHandshakeAttach(name)
+	pr, pw := openAttachPipe()
+	tuiCmd := launchTUI(pr)
+	pr.Close()
+
+	go pumpAttachStream(reader, conn, pw)
+
+	tuiCmd.Wait()
+	conn.Close()
+	pw.Close()
+}
+
+func dialAndHandshakeAttach(name string) (net.Conn, *bufio.Reader) {
 	conn, err := net.Dial("unix", daemon.SocketPath())
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "cannot connect to daemon: %v\n", err)
 		os.Exit(1)
 	}
 
-	// send attach request
-	reqData, _ := json.Marshal(daemon.Request{Cmd: "attach", Name: name})
+	reqData, _ := json.Marshal(daemon.Request{Cmd: daemon.CmdAttach, Name: name})
 	conn.Write(reqData)
 	conn.Write([]byte("\n"))
 	conn.SetDeadline(time.Now().Add(5 * time.Second))
 
-	// read initial response
 	reader := bufio.NewReader(conn)
 	firstLine, err := reader.ReadBytes('\n')
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error reading from daemon: %v\n", err)
 		os.Exit(1)
 	}
+
 	var resp daemon.Response
 	if err := json.Unmarshal(firstLine, &resp); err != nil || !resp.OK {
-		errMsg := "unknown error"
-		if resp.Error != "" {
-			errMsg = resp.Error
+		errMsg := resp.Error
+		if errMsg == "" {
+			errMsg = "unknown error"
 		}
 		fmt.Fprintf(os.Stderr, "attach failed: %s\n", errMsg)
 		os.Exit(1)
 	}
-	conn.SetDeadline(time.Time{}) // clear deadline for streaming
 
-	// create a pipe: Go writes log lines to pw, TUI reads from pr via fd3
+	conn.SetDeadline(time.Time{}) // clear for streaming
+	return conn, reader
+}
+
+func openAttachPipe() (pr, pw *os.File) {
 	pr, pw, err := os.Pipe()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "pipe error: %v\n", err)
 		os.Exit(1)
 	}
+	return pr, pw
+}
 
-	// find tui.ts location — relative to the ascii binary
-	exePath, _ := os.Executable()
-	exeDir := filepath.Dir(exePath)
-	tuiPath := filepath.Join(exeDir, "frontend", "tui.ts")
-	// fallback: check if we're in the source tree
-	if _, err := os.Stat(tuiPath); err != nil {
-		// try relative to cwd
-		tuiPath = filepath.Join("frontend", "tui.ts")
-		if _, err := os.Stat(tuiPath); err != nil {
-			fmt.Fprintf(os.Stderr, "cannot find tui.ts\n")
-			os.Exit(1)
-		}
-	}
+func launchTUI(logPipe *os.File) *exec.Cmd {
+	tuiPath := resolveTUIPath()
+	bunPath := resolveBunPath()
 
-	// find bun
-	bunPath, err := exec.LookPath("bun")
-	if err != nil {
-		// try common location
-		home, _ := os.UserHomeDir()
-		bunPath = filepath.Join(home, ".bun", "bin", "bun")
-		if _, err := os.Stat(bunPath); err != nil {
-			fmt.Fprintf(os.Stderr, "bun not found — install bun to use ascii attach\n")
-			os.Exit(1)
-		}
-	}
+	cmd := exec.Command(bunPath, "run", tuiPath)
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	cmd.ExtraFiles = []*os.File{logPipe} // fd3 = log stream
+	cmd.Env = append(os.Environ(), "ASCII_LOG_FD=3")
 
-	// launch TUI with fd3 as the log stream
-	tuiCmd := exec.Command(bunPath, "run", tuiPath)
-	tuiCmd.Stdin = os.Stdin
-	tuiCmd.Stdout = os.Stdout
-	tuiCmd.Stderr = os.Stderr
-	tuiCmd.ExtraFiles = []*os.File{pr} // fd3 = pr
-	tuiCmd.Env = append(os.Environ(), "ASCII_LOG_FD=3")
-
-	if err := tuiCmd.Start(); err != nil {
+	if err := cmd.Start(); err != nil {
 		fmt.Fprintf(os.Stderr, "failed to start TUI: %v\n", err)
 		os.Exit(1)
 	}
-	pr.Close() // parent doesn't need the read end
-
-	// pump daemon stream → pipe (which becomes fd3 in TUI)
-	go func() {
-		defer pw.Close()
-		defer conn.Close()
-		buf := make([]byte, attachReadBufSize)
-		for {
-			n, err := reader.Read(buf)
-			if n > 0 {
-				pw.Write(buf[:n])
-			}
-			if err != nil {
-				return
-			}
-		}
-	}()
-
-	// wait for TUI to exit
-	tuiCmd.Wait()
-	conn.Close()
-	pw.Close()
+	return cmd
 }
 
-// findMakefileDirs looks one level deep for subdirectories containing a Makefile.
+func resolveTUIPath() string {
+	exePath, _ := os.Executable()
+	candidates := []string{
+		filepath.Join(filepath.Dir(exePath), "frontend", "tui.ts"),
+		filepath.Join("frontend", "tui.ts"),
+	}
+	for _, p := range candidates {
+		if _, err := os.Stat(p); err == nil {
+			return p
+		}
+	}
+	fmt.Fprintf(os.Stderr, "cannot find tui.ts\n")
+	os.Exit(1)
+	panic("unreachable")
+}
+
+func resolveBunPath() string {
+	if path, err := exec.LookPath("bun"); err == nil {
+		return path
+	}
+	home, _ := os.UserHomeDir()
+	fallback := filepath.Join(home, ".bun", "bin", "bun")
+	if _, err := os.Stat(fallback); err == nil {
+		return fallback
+	}
+	fmt.Fprintf(os.Stderr, "bun not found — install bun to use ascii attach\n")
+	os.Exit(1)
+	panic("unreachable")
+}
+
+func pumpAttachStream(reader *bufio.Reader, conn net.Conn, pw *os.File) {
+	defer pw.Close()
+	defer conn.Close()
+
+	buf := make([]byte, attachReadBufSize)
+	for {
+		n, err := reader.Read(buf)
+		if n > 0 {
+			pw.Write(buf[:n])
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
 func findMakefileDirs(dir string) []string {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil
 	}
+
 	var found []string
 	for _, e := range entries {
 		if !e.IsDir() || e.Name()[0] == '.' {
