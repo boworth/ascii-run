@@ -28,5 +28,22 @@ const EmptyJSON = "{}"
 // Trace command sentinel
 const TraceClearAll = "all"
 
+// Log levels
+const (
+	LevelDebug = "debug"
+	LevelInfo  = "info"
+	LevelWarn  = "warn"
+	LevelError = "error"
+)
+
+// Entry types (as stored in DB)
+const (
+	EntryTypeStandard = "standard"
+	EntryTypeAscii    = "ascii"
+	EntryTypeDump     = "dump"
+	EntryTypeProfile  = "profile"
+	EntryTypeTrace    = "trace"
+)
+
 // AsciiDir is the name of the hidden directory used by ascii.
 const AsciiDir = ".ascii"

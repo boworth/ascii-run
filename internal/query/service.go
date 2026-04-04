@@ -37,24 +37,24 @@ type LogsSummary struct {
 }
 
 type AsciiGroup struct {
-	DedupKey string    `json:"dedup_key"`
-	Message  string    `json:"message"`
-	Component string   `json:"component,omitempty"`
-	Count    int64     `json:"count"`
-	LastSeen time.Time `json:"last_seen"`
+	DedupKey  string    `json:"dedup_key"`
+	Message   string    `json:"message"`
+	Component string    `json:"component,omitempty"`
+	Count     int64     `json:"count"`
+	LastSeen  time.Time `json:"last_seen"`
 }
 
 type LogGroup struct {
-	DedupKey     string    `json:"dedup_key"`
-	Message      string    `json:"message"`
-	Level        string    `json:"level"`
-	Component    string    `json:"component,omitempty"`
-	SourceFile   string    `json:"source_file,omitempty"`
-	SourceLine   int       `json:"source_line,omitempty"`
-	SourceFunc   string    `json:"source_func,omitempty"`
-	Count        int64     `json:"count"`
-	FirstSeen    time.Time `json:"first_seen"`
-	LastSeen     time.Time `json:"last_seen"`
+	DedupKey     string            `json:"dedup_key"`
+	Message      string            `json:"message"`
+	Level        string            `json:"level"`
+	Component    string            `json:"component,omitempty"`
+	SourceFile   string            `json:"source_file,omitempty"`
+	SourceLine   int               `json:"source_line,omitempty"`
+	SourceFunc   string            `json:"source_func,omitempty"`
+	Count        int64             `json:"count"`
+	FirstSeen    time.Time         `json:"first_seen"`
+	LastSeen     time.Time         `json:"last_seen"`
 	SampleFields map[string]string `json:"sample_fields,omitempty"`
 }
 

@@ -12,6 +12,18 @@ import (
 	"github.com/bo/ascii/internal/query"
 )
 
+const (
+	rpcParseError      = -32700
+	rpcMethodNotFound  = -32601
+	rpcInvalidParams   = -32602
+	rpcServerError     = -32000
+	rpcToolError       = -32010
+	mcpProtocolVersion = "2025-03-26"
+	serverName         = "ascii"
+	serverVersion      = "0.1.0"
+	jsonrpcVersion     = "2.0"
+)
+
 type Server struct {
 	service query.Service
 	in      *bufio.Reader
@@ -34,7 +46,7 @@ func (s *Server) Run() error {
 
 		var req rpcRequest
 		if err := json.Unmarshal(payload, &req); err != nil {
-			_ = s.writeError(nil, -32700, "parse error")
+			_ = s.writeError(nil, rpcParseError, "parse error")
 			continue
 		}
 
@@ -43,7 +55,7 @@ func (s *Server) Run() error {
 			continue
 		}
 		if err := s.handleRequest(req); err != nil {
-			_ = s.writeError(req.ID, -32000, err.Error())
+			_ = s.writeError(req.ID, rpcServerError, err.Error())
 		}
 	}
 }
@@ -59,10 +71,10 @@ func (s *Server) handleRequest(req rpcRequest) error {
 	switch req.Method {
 	case "initialize":
 		return s.writeResult(req.ID, map[string]any{
-			"protocolVersion": "2025-03-26",
+			"protocolVersion": mcpProtocolVersion,
 			"serverInfo": map[string]any{
-				"name":    "ascii",
-				"version": "0.1.0",
+				"name":    serverName,
+				"version": serverVersion,
 			},
 			"capabilities": map[string]any{
 				"tools": map[string]any{},
@@ -75,7 +87,7 @@ func (s *Server) handleRequest(req rpcRequest) error {
 	case "tools/call":
 		return s.handleToolCall(req)
 	default:
-		return s.writeError(req.ID, -32601, "method not found")
+		return s.writeError(req.ID, rpcMethodNotFound, "method not found")
 	}
 }
 
@@ -85,7 +97,7 @@ func (s *Server) handleToolCall(req rpcRequest) error {
 		Arguments map[string]any `json:"arguments"`
 	}
 	if err := json.Unmarshal(req.Params, &p); err != nil {
-		return s.writeError(req.ID, -32602, "invalid params")
+		return s.writeError(req.ID, rpcInvalidParams, "invalid params")
 	}
 
 	var result any
@@ -108,10 +120,10 @@ func (s *Server) handleToolCall(req rpcRequest) error {
 	case "ascii_status":
 		result, err = s.callStatus(p.Arguments)
 	default:
-		return s.writeError(req.ID, -32601, "unknown tool")
+		return s.writeError(req.ID, rpcMethodNotFound, "unknown tool")
 	}
 	if err != nil {
-		return s.writeError(req.ID, -32010, err.Error())
+		return s.writeError(req.ID, rpcToolError, err.Error())
 	}
 
 	b, _ := json.Marshal(result)
@@ -285,11 +297,11 @@ type rpcError struct {
 }
 
 func (s *Server) writeResult(id json.RawMessage, result any) error {
-	return s.write(rpcResponse{JSONRPC: "2.0", ID: id, Result: result})
+	return s.write(rpcResponse{JSONRPC: jsonrpcVersion, ID: id, Result: result})
 }
 
 func (s *Server) writeError(id json.RawMessage, code int, message string) error {
-	return s.write(rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: code, Message: message}})
+	return s.write(rpcResponse{JSONRPC: jsonrpcVersion, ID: id, Error: &rpcError{Code: code, Message: message}})
 }
 
 func (s *Server) write(resp rpcResponse) error {
