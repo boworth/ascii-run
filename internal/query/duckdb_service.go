@@ -28,11 +28,11 @@ type DuckDBService struct {
 func NewDuckDBService(dbPath string) (*DuckDBService, error) {
 	db, err := sql.Open("duckdb", dbPath)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("open duckdb %s: %w", dbPath, err)
 	}
 	if err := db.Ping(); err != nil {
 		_ = db.Close()
-		return nil, err
+		return nil, fmt.Errorf("ping duckdb %s: %w", dbPath, err)
 	}
 	return &DuckDBService{db: db}, nil
 }
@@ -801,7 +801,7 @@ func (s *DuckDBService) resolveRunID(processName, reqRunID string) (string, erro
 		if err == sql.ErrNoRows {
 			return "", fmt.Errorf("no run found for process %q", processName)
 		}
-		return "", err
+		return "", fmt.Errorf("resolve run for %q: %w", processName, err)
 	}
 	return runID, nil
 }

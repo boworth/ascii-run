@@ -104,7 +104,7 @@ func (s *DuckDBSink) BeginRun(ctx context.Context, run RunMeta) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		s.errors.Add(1)
-		return err
+		return fmt.Errorf("begin run tx: %w", err)
 	}
 	defer tx.Rollback()
 
@@ -112,7 +112,8 @@ func (s *DuckDBSink) BeginRun(ctx context.Context, run RunMeta) error {
 		INSERT INTO runs (run_id, process_name, started_at, ended_at, status, git_commit, git_branch, git_dirty)
 		VALUES (?, ?, ?, NULL, ?, ?, ?, ?)
 	`, run.RunID, run.ProcessName, run.StartedAt, statusOrDefault(run.Status, constants.RunStatusRunning), run.GitCommit, run.GitBranch, run.GitDirty); err != nil {
-		return err
+		s.errors.Add(1)
+		return fmt.Errorf("insert run: %w", err)
 	}
 
 	oldRows, err := tx.QueryContext(ctx, `
@@ -124,7 +125,7 @@ func (s *DuckDBSink) BeginRun(ctx context.Context, run RunMeta) error {
 	`, run.ProcessName, s.retainRuns)
 	if err != nil {
 		s.errors.Add(1)
-		return err
+		return fmt.Errorf("query old runs: %w", err)
 	}
 	defer oldRows.Close()
 
@@ -133,33 +134,33 @@ func (s *DuckDBSink) BeginRun(ctx context.Context, run RunMeta) error {
 		var runID string
 		if err := oldRows.Scan(&runID); err != nil {
 			s.errors.Add(1)
-			return err
+			return fmt.Errorf("scan old run id: %w", err)
 		}
 		pruneRunIDs = append(pruneRunIDs, runID)
 	}
 	if err := oldRows.Err(); err != nil {
 		s.errors.Add(1)
-		return err
+		return fmt.Errorf("iterate old runs: %w", err)
 	}
 
 	for _, pruneRunID := range pruneRunIDs {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM log_events WHERE run_id = ? AND process_name = ?`, pruneRunID, run.ProcessName); err != nil {
 			s.errors.Add(1)
-			return err
+			return fmt.Errorf("prune events for run %s: %w", pruneRunID, err)
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM log_dedup WHERE run_id = ? AND process_name = ?`, pruneRunID, run.ProcessName); err != nil {
 			s.errors.Add(1)
-			return err
+			return fmt.Errorf("prune dedup for run %s: %w", pruneRunID, err)
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM runs WHERE run_id = ? AND process_name = ?`, pruneRunID, run.ProcessName); err != nil {
 			s.errors.Add(1)
-			return err
+			return fmt.Errorf("prune run %s: %w", pruneRunID, err)
 		}
 	}
 
 	if err := tx.Commit(); err != nil {
 		s.errors.Add(1)
-		return err
+		return fmt.Errorf("commit begin run: %w", err)
 	}
 	s.beginRuns.Add(1)
 	return nil
@@ -179,7 +180,7 @@ func (s *DuckDBSink) EndRun(ctx context.Context, run RunMeta) error {
 	`, run.EndedAt, statusOrDefault(run.Status, constants.RunStatusStopped), run.RunID)
 	if err != nil {
 		s.errors.Add(1)
-		return err
+		return fmt.Errorf("update run %s: %w", run.RunID, err)
 	}
 	s.endRuns.Add(1)
 	return nil
@@ -193,7 +194,7 @@ func (s *DuckDBSink) Flush(ctx context.Context, b Batch) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		s.errors.Add(1)
-		return err
+		return fmt.Errorf("flush tx: %w", err)
 	}
 	defer tx.Rollback()
 
@@ -206,7 +207,8 @@ func (s *DuckDBSink) Flush(ctx context.Context, b Batch) error {
 			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`)
 		if err != nil {
-			return err
+			s.errors.Add(1)
+			return fmt.Errorf("prepare event insert: %w", err)
 		}
 		for _, ev := range b.Events {
 			if _, err := stmt.ExecContext(ctx,
@@ -215,11 +217,13 @@ func (s *DuckDBSink) Flush(ctx context.Context, b Batch) error {
 				ev.FieldsJSON, ev.DedupKey,
 			); err != nil {
 				_ = stmt.Close()
-				return err
+				s.errors.Add(1)
+				return fmt.Errorf("exec event insert: %w", err)
 			}
 		}
 		if err := stmt.Close(); err != nil {
-			return err
+			s.errors.Add(1)
+			return fmt.Errorf("close event stmt: %w", err)
 		}
 	}
 
@@ -236,7 +240,8 @@ func (s *DuckDBSink) Flush(ctx context.Context, b Batch) error {
 				sample_fields_json = excluded.sample_fields_json
 		`)
 		if err != nil {
-			return err
+			s.errors.Add(1)
+			return fmt.Errorf("prepare dedup upsert: %w", err)
 		}
 		for _, d := range b.DedupUpserts {
 			if _, err := stmt.ExecContext(ctx,
@@ -244,17 +249,19 @@ func (s *DuckDBSink) Flush(ctx context.Context, b Batch) error {
 				d.Level, d.Component, d.Count, d.FirstSeen, d.LastSeen, d.SampleFieldsJSON,
 			); err != nil {
 				_ = stmt.Close()
-				return err
+				s.errors.Add(1)
+				return fmt.Errorf("exec dedup upsert: %w", err)
 			}
 		}
 		if err := stmt.Close(); err != nil {
-			return err
+			s.errors.Add(1)
+			return fmt.Errorf("close dedup stmt: %w", err)
 		}
 	}
 
 	if err := tx.Commit(); err != nil {
 		s.errors.Add(1)
-		return err
+		return fmt.Errorf("commit flush: %w", err)
 	}
 	s.flushBatches.Add(1)
 	s.flushEvents.Add(int64(len(b.Events)))
