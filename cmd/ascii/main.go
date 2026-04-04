@@ -8,14 +8,23 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/bo/ascii/internal/config"
+	"github.com/bo/ascii/internal/constants"
 	"github.com/bo/ascii/internal/daemon"
 	"github.com/bo/ascii/internal/mcp"
 	"github.com/bo/ascii/internal/process"
 	querysvc "github.com/bo/ascii/internal/query"
+)
+
+const (
+	daemonPollAttempts = 50
+	daemonPollInterval = 100 * time.Millisecond
+	attachReadBufSize  = 4096
 )
 
 func main() {
@@ -46,6 +55,12 @@ func main() {
 		cmdStatus()
 	case "metrics":
 		cmdMetrics()
+	case "logs":
+		requireArg(2, "process name")
+		cmdLogs(os.Args[2], os.Args[3:])
+	case "profile":
+		requireArg(2, "process name")
+		cmdProfile(os.Args[2], os.Args[3:])
 	case "kill-ghost":
 		requireArg(2, "process name")
 		cmdKillGhost(os.Args[2])
@@ -77,7 +92,7 @@ func main() {
 			cmdTraceList(os.Args[3])
 		case "clear":
 			requireArg(3, "process name")
-			id := "all"
+			id := constants.TraceClearAll
 			if len(os.Args) > 4 {
 				id = os.Args[4]
 			}
@@ -100,8 +115,10 @@ Usage:
   ascii run [--debug] <name> [profile] [-- args...]  Build and start a process
   ascii stop <name>       Stop a running process
   ascii restart <name>    Restart a process
-  ascii status            Show all process states
-  ascii metrics           Show daemon ingestion/store metrics
+  ascii status            Show all process states (JSON)
+  ascii metrics           Show daemon ingestion/store metrics (JSON)
+  ascii logs <name>       Query logs (JSON)
+  ascii profile <name>    Query profile stats/diff (JSON)
   ascii attach <name>     Open TUI to watch a running process
   ascii mcp               Start MCP stdio server (DB/query layer only)
   ascii add <path>        Add a project to ascii.yaml
@@ -150,8 +167,8 @@ func ensureDaemon() {
 	cmd.Process.Release()
 
 	// wait for daemon to be ready
-	for i := 0; i < 50; i++ {
-		time.Sleep(100 * time.Millisecond)
+	for i := 0; i < daemonPollAttempts; i++ {
+		time.Sleep(daemonPollInterval)
 		if daemon.IsRunning() {
 			return
 		}
@@ -292,7 +309,7 @@ func cmdTraceClear(name, id string) {
 		fmt.Fprintf(os.Stderr, "error: %s\n", resp.Error)
 		os.Exit(1)
 	}
-	if id == "all" {
+	if id == constants.TraceClearAll {
 		fmt.Println("all tracepoints cleared")
 	} else {
 		fmt.Printf("tracepoint %s cleared\n", id)
@@ -321,55 +338,249 @@ func cmdRestart(name string) {
 
 func cmdStatus() {
 	if !daemon.IsRunning() {
-		fmt.Println("daemon is not running")
-		return
+		exitWithCmdError("status", "", "daemon is not running")
 	}
 
 	resp := sendCmd(daemon.Request{Cmd: "status"})
 	if !resp.OK {
-		fmt.Fprintf(os.Stderr, "error: %s\n", resp.Error)
-		os.Exit(1)
+		exitWithCmdError("status", "", resp.Error)
 	}
 
-	// resp.Data is []ProcessInfo as JSON
-	data, _ := json.Marshal(resp.Data)
-	var infos []daemon.ProcessInfo
-	json.Unmarshal(data, &infos)
-
-	if len(infos) == 0 {
-		fmt.Println("no processes configured")
-		return
-	}
-
-	fmt.Printf("%-20s %-10s %-8s %-6s %-10s\n", "NAME", "STATE", "PID", "LANG", "STARTED")
-	fmt.Printf("%-20s %-10s %-8s %-6s %-10s\n", "----", "-----", "---", "----", "-------")
-	for _, info := range infos {
-		pid := "-"
-		if info.PID > 0 {
-			pid = fmt.Sprintf("%d", info.PID)
-		}
-		started := "-"
-		if info.StartedAt != "" {
-			started = info.StartedAt
-		}
-		fmt.Printf("%-20s %-10s %-8s %-6s %-10s\n", info.Name, info.State, pid, info.Lang, started)
-	}
+	printJSON(map[string]any{"processes": resp.Data})
 }
 
 func cmdMetrics() {
 	if !daemon.IsRunning() {
-		fmt.Println("daemon is not running")
-		return
+		exitWithCmdError("metrics", "", "daemon is not running")
 	}
 
 	resp := sendCmd(daemon.Request{Cmd: "metrics"})
 	if !resp.OK {
-		fmt.Fprintf(os.Stderr, "error: %s\n", resp.Error)
-		os.Exit(1)
+		exitWithCmdError("metrics", "", resp.Error)
 	}
 
-	b, _ := json.MarshalIndent(resp.Data, "", "  ")
-	fmt.Println(string(b))
+	printJSON(map[string]any{"processes": map[string]any{"daemon": resp.Data}})
+}
+
+func cmdLogs(name string, args []string) {
+	svc, err := querysvc.NewDuckDBService(daemon.AgentStorePath())
+	if err != nil {
+		exitWithCmdError("logs", name, err.Error())
+	}
+	defer svc.Close()
+
+	var (
+		levels     []string
+		components []string
+		sourceFunc string
+		search     string
+		since      time.Time
+		limit      int
+		inspectKey string
+		aroundKey  string
+		diff       bool
+		diffRun    string
+		diffWindow time.Duration
+	)
+
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		next := func() string {
+			if i+1 >= len(args) {
+				exitWithCmdError("logs", name, fmt.Sprintf("missing value for %s", a))
+			}
+			i++
+			return args[i]
+		}
+		switch a {
+		case "--level":
+			levels = splitCSV(next())
+		case "--component":
+			components = splitCSV(next())
+		case "--func":
+			sourceFunc = next()
+		case "--search":
+			search = next()
+		case "--last":
+			d, err := time.ParseDuration(next())
+			if err != nil {
+				exitWithCmdError("logs", name, err.Error())
+			}
+			since = time.Now().Add(-d)
+		case "--limit":
+			n, err := strconv.Atoi(next())
+			if err != nil {
+				exitWithCmdError("logs", name, err.Error())
+			}
+			limit = n
+		case "--inspect":
+			inspectKey = next()
+		case "--around":
+			aroundKey = next()
+		case "--diff":
+			diff = true
+		case "--diff-run":
+			diffRun = next()
+		case "--diff-window":
+			d, err := time.ParseDuration(next())
+			if err != nil {
+				exitWithCmdError("logs", name, err.Error())
+			}
+			diffWindow = d
+		default:
+			exitWithCmdError("logs", name, fmt.Sprintf("unknown flag %s", a))
+		}
+	}
+
+	if inspectKey != "" {
+		res, err := svc.LogsInspect(querysvc.LogsInspectRequest{ProcessName: name, DedupKey: inspectKey, Limit: limit})
+		if err != nil {
+			exitWithCmdError("logs", name, err.Error())
+		}
+		printJSON(res)
+		return
+	}
+	if aroundKey != "" {
+		res, err := svc.LogsAround(querysvc.LogsAroundRequest{ProcessName: name, DedupKey: aroundKey})
+		if err != nil {
+			exitWithCmdError("logs", name, err.Error())
+		}
+		printJSON(res)
+		return
+	}
+	if diffWindow > 0 {
+		if len(components) == 0 {
+			exitWithCmdError("logs", name, "--diff-window requires --component")
+		}
+		res, err := svc.DiffWindows(querysvc.DiffWindowsRequest{ProcessName: name, Component: components[0], Window: diffWindow})
+		if err != nil {
+			exitWithCmdError("logs", name, err.Error())
+		}
+		printJSON(res)
+		return
+	}
+	if diff {
+		if len(components) == 0 {
+			exitWithCmdError("logs", name, "--diff requires --component")
+		}
+		res, err := svc.DiffRuns(querysvc.DiffRunsRequest{ProcessName: name, Component: components[0], BaselineRunID: diffRun})
+		if err != nil {
+			exitWithCmdError("logs", name, err.Error())
+		}
+		printJSON(res)
+		return
+	}
+
+	res, err := svc.LogsAggregated(querysvc.LogsAggregatedRequest{
+		ProcessName: name,
+		Levels:      levels,
+		Components:  components,
+		SourceFunc:  sourceFunc,
+		Search:      search,
+		Since:       since,
+		Limit:       limit,
+	})
+	if err != nil {
+		exitWithCmdError("logs", name, err.Error())
+	}
+	printJSON(res)
+}
+
+func cmdProfile(name string, args []string) {
+	svc, err := querysvc.NewDuckDBService(daemon.AgentStorePath())
+	if err != nil {
+		exitWithCmdError("profile", name, err.Error())
+	}
+	defer svc.Close()
+
+	var (
+		sourceFunc string
+		sortBy     string
+		since      time.Time
+		limit      int
+		diff       bool
+		diffRun    string
+	)
+
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		next := func() string {
+			if i+1 >= len(args) {
+				exitWithCmdError("profile", name, fmt.Sprintf("missing value for %s", a))
+			}
+			i++
+			return args[i]
+		}
+		switch a {
+		case "--func":
+			sourceFunc = next()
+		case "--sort":
+			sortBy = next()
+		case "--last":
+			d, err := time.ParseDuration(next())
+			if err != nil {
+				exitWithCmdError("profile", name, err.Error())
+			}
+			since = time.Now().Add(-d)
+		case "--limit":
+			n, err := strconv.Atoi(next())
+			if err != nil {
+				exitWithCmdError("profile", name, err.Error())
+			}
+			limit = n
+		case "--diff":
+			diff = true
+		case "--diff-run":
+			diffRun = next()
+		default:
+			exitWithCmdError("profile", name, fmt.Sprintf("unknown flag %s", a))
+		}
+	}
+
+	if diff {
+		res, err := svc.ProfileDiff(querysvc.ProfileDiffRequest{ProcessName: name, SourceFunc: sourceFunc, BaselineRunID: diffRun, Limit: limit})
+		if err != nil {
+			exitWithCmdError("profile", name, err.Error())
+		}
+		printJSON(res)
+		return
+	}
+
+	res, err := svc.ProfileStats(querysvc.ProfileStatsRequest{ProcessName: name, SourceFunc: sourceFunc, SortBy: sortBy, Since: since, Limit: limit})
+	if err != nil {
+		exitWithCmdError("profile", name, err.Error())
+	}
+	printJSON(res)
+}
+
+func printJSON(v any) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		exitWithCmdError("internal", "", err.Error())
+	}
+	fmt.Fprintln(os.Stdout, string(b))
+}
+
+func exitWithCmdError(command, process, message string) {
+	errPayload := map[string]string{"error": message, "command": command, "process": process}
+	b, _ := json.Marshal(errPayload)
+	fmt.Fprintln(os.Stderr, string(b))
+	os.Exit(1)
+}
+
+func splitCSV(v string) []string {
+	if strings.TrimSpace(v) == "" {
+		return nil
+	}
+	parts := strings.Split(v, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 func cmdMCP() {
@@ -611,7 +822,7 @@ func cmdAttach(name string) {
 	go func() {
 		defer pw.Close()
 		defer conn.Close()
-		buf := make([]byte, 4096)
+		buf := make([]byte, attachReadBufSize)
 		for {
 			n, err := reader.Read(buf)
 			if n > 0 {
