@@ -46,8 +46,9 @@ func New(router LogRouter) *Server {
 	}
 }
 
-// Start listens on the gRPC unix socket.
-func (s *Server) Start() error {
+// Listen binds the gRPC unix socket and registers the server.
+// Call Serve() in a goroutine after Listen succeeds.
+func (s *Server) Listen() error {
 	sockPath := GRPCSocketPath()
 	os.Remove(sockPath) // clean stale
 
@@ -63,8 +64,28 @@ func (s *Server) Start() error {
 	s.mu.Unlock()
 
 	fmt.Fprintf(os.Stderr, "ascii grpc server listening on %s\n", sockPath)
+	return nil
+}
 
-	return s.server.Serve(listener)
+// Serve starts accepting connections on the bound listener.
+// Blocks until the server is stopped. Must call Listen() first.
+func (s *Server) Serve() error {
+	s.mu.Lock()
+	srv := s.server
+	lis := s.listener
+	s.mu.Unlock()
+	if srv == nil || lis == nil {
+		return fmt.Errorf("grpc server: Listen() not called")
+	}
+	return srv.Serve(lis)
+}
+
+// Start listens on the gRPC unix socket and serves. Blocks until stopped.
+func (s *Server) Start() error {
+	if err := s.Listen(); err != nil {
+		return err
+	}
+	return s.Serve()
 }
 
 // Stop gracefully stops the gRPC server.

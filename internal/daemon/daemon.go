@@ -269,8 +269,11 @@ func (d *Daemon) Run() error {
 
 	// start gRPC log server
 	d.grpcServer = asciigrpc.New(d)
+	if err := d.grpcServer.Listen(); err != nil {
+		return fmt.Errorf("grpc server: %w", err)
+	}
 	go func() {
-		if err := d.grpcServer.Start(); err != nil {
+		if err := d.grpcServer.Serve(); err != nil {
 			fmt.Fprintf(os.Stderr, "grpc server error: %v\n", err)
 		}
 	}()
