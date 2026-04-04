@@ -158,3 +158,105 @@ func TestIngestionToDuckDBCorrectness(t *testing.T) {
 		t.Fatalf("expected ended_at to be set")
 	}
 }
+
+func TestBeginRunTruncatesPreviousRun(t *testing.T) {
+	t.Parallel()
+
+	dbPath := t.TempDir() + "/truncate_test.duckdb"
+	sink, err := NewDuckDBSink(DuckDBConfig{Path: dbPath})
+	if err != nil {
+		t.Fatalf("new duckdb sink: %v", err)
+	}
+	defer sink.Close()
+
+	ctx := context.Background()
+	now := time.Now()
+
+	// Start run-1 and flush some events.
+	if err := sink.BeginRun(ctx, RunMeta{RunID: "run-1", ProcessName: "svc", StartedAt: now}); err != nil {
+		t.Fatalf("begin run-1: %v", err)
+	}
+
+	if err := sink.Flush(ctx, Batch{
+		Events: []CanonicalEvent{
+			{
+				EventID:     1,
+				RunID:       "run-1",
+				ProcessName: "svc",
+				ProcessPID:  100,
+				EventTime:   now,
+				IngestedAt:  now,
+				Level:       "info",
+				EntryType:   "standard",
+				Component:   "svc/main",
+				Message:     "hello from run-1",
+				SourceFile:  "main.go",
+				SourceLine:  10,
+				SourceFunc:  "main",
+				DedupKey:    "hello|main.go",
+			},
+			{
+				EventID:     2,
+				RunID:       "run-1",
+				ProcessName: "svc",
+				ProcessPID:  100,
+				EventTime:   now,
+				IngestedAt:  now,
+				Level:       "info",
+				EntryType:   "standard",
+				Component:   "svc/main",
+				Message:     "world from run-1",
+				SourceFile:  "main.go",
+				SourceLine:  20,
+				SourceFunc:  "main",
+				DedupKey:    "world|main.go",
+			},
+		},
+	}); err != nil {
+		t.Fatalf("flush run-1 events: %v", err)
+	}
+
+	// Verify run-1 events exist.
+	var run1Events int
+	if err := sink.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM log_events WHERE run_id = 'run-1'`).Scan(&run1Events); err != nil {
+		t.Fatalf("count run-1 events: %v", err)
+	}
+	if run1Events != 2 {
+		t.Fatalf("expected 2 run-1 events, got %d", run1Events)
+	}
+
+	// Start run-2 — this should truncate all run-1 data.
+	if err := sink.BeginRun(ctx, RunMeta{RunID: "run-2", ProcessName: "svc", StartedAt: now.Add(time.Second)}); err != nil {
+		t.Fatalf("begin run-2: %v", err)
+	}
+
+	// Verify run-1 data is gone.
+	var remaining int
+	if err := sink.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM log_events WHERE run_id = 'run-1'`).Scan(&remaining); err != nil {
+		t.Fatalf("count remaining run-1 events: %v", err)
+	}
+	if remaining != 0 {
+		t.Fatalf("expected 0 run-1 events after new run, got %d", remaining)
+	}
+
+	// Verify run-2 metadata exists in runs table.
+	var runID, status string
+	if err := sink.db.QueryRowContext(ctx, `SELECT run_id, status FROM runs WHERE run_id = 'run-2'`).Scan(&runID, &status); err != nil {
+		t.Fatalf("query run-2 metadata: %v", err)
+	}
+	if runID != "run-2" {
+		t.Fatalf("expected run_id run-2, got %q", runID)
+	}
+	if status != "running" {
+		t.Fatalf("expected status running, got %q", status)
+	}
+
+	// Verify run-1 is no longer in the runs table.
+	var oldRuns int
+	if err := sink.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM runs WHERE run_id = 'run-1'`).Scan(&oldRuns); err != nil {
+		t.Fatalf("count old runs: %v", err)
+	}
+	if oldRuns != 0 {
+		t.Fatalf("expected 0 run-1 entries in runs, got %d", oldRuns)
+	}
+}

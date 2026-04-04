@@ -34,7 +34,9 @@ func (s *DuckDBService) StatusOverview(req StatusOverviewRequest) (StatusOvervie
 	}
 	res := StatusOverviewResult{ProcessName: req.ProcessName, RunID: runID, GeneratedAt: time.Now()}
 
-	_ = s.db.QueryRow(`SELECT status FROM runs WHERE run_id = ?`, runID).Scan(&res.RunStatus)
+	if err := s.db.QueryRow(`SELECT status FROM runs WHERE run_id = ?`, runID).Scan(&res.RunStatus); err != nil {
+		return StatusOverviewResult{}, fmt.Errorf("run %s not found: %w", runID, err)
+	}
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM log_events WHERE run_id = ? AND process_name = ?`, runID, req.ProcessName).Scan(&res.TotalEvents)
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM log_events WHERE run_id = ? AND process_name = ? AND level = 'error'`, runID, req.ProcessName).Scan(&res.ErrorCount)
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM log_events WHERE run_id = ? AND process_name = ? AND level = 'warn'`, runID, req.ProcessName).Scan(&res.WarnCount)
@@ -59,6 +61,9 @@ func (s *DuckDBService) StatusOverview(req StatusOverviewRequest) (StatusOvervie
 		}
 		res.TopComponents = append(res.TopComponents, cc)
 	}
+	if err := rows.Err(); err != nil {
+		return StatusOverviewResult{}, err
+	}
 
 	rows2, err := s.db.Query(`
 		SELECT dedup_key, count
@@ -77,6 +82,9 @@ func (s *DuckDBService) StatusOverview(req StatusOverviewRequest) (StatusOvervie
 			return StatusOverviewResult{}, err
 		}
 		res.TopDedupKeys = append(res.TopDedupKeys, dk)
+	}
+	if err := rows2.Err(); err != nil {
+		return StatusOverviewResult{}, err
 	}
 
 	return res, nil
@@ -114,6 +122,9 @@ func (s *DuckDBService) RecentIssues(req RecentIssuesRequest) (RecentIssuesResul
 			return RecentIssuesResult{}, err
 		}
 		res.Issues = append(res.Issues, d)
+	}
+	if err := rows.Err(); err != nil {
+		return RecentIssuesResult{}, err
 	}
 	return res, nil
 }
@@ -157,6 +168,9 @@ func (s *DuckDBService) InspectDedupKey(req InspectDedupKeyRequest) (InspectDedu
 		}
 		res.Events = append(res.Events, ev)
 	}
+	if err := rows.Err(); err != nil {
+		return InspectDedupKeyResult{}, err
+	}
 	return res, nil
 }
 
@@ -168,13 +182,17 @@ func (s *DuckDBService) KeywordSearch(req KeywordSearchRequest) (KeywordSearchRe
 	if req.Limit <= 0 {
 		req.Limit = 50
 	}
-	needle := "%" + strings.ToLower(req.Query) + "%"
+	escaped := strings.ToLower(req.Query)
+	escaped = strings.ReplaceAll(escaped, `\`, `\\`)
+	escaped = strings.ReplaceAll(escaped, `%`, `\%`)
+	escaped = strings.ReplaceAll(escaped, `_`, `\_`)
+	needle := "%" + escaped + "%"
 	rows, err := s.db.Query(`
 		SELECT event_id, event_time, ingested_at, level, entry_type, component, message, source_file, source_line, source_func, COALESCE(fields_json, '{}'), dedup_key, process_name, process_pid, run_id
 		FROM log_events
 		WHERE run_id = ? AND process_name = ?
 		  AND (
-			LOWER(message) LIKE ? OR LOWER(component) LIKE ? OR LOWER(source_file) LIKE ? OR LOWER(source_func) LIKE ? OR LOWER(COALESCE(fields_json, '{}')) LIKE ?
+			LOWER(message) LIKE ? ESCAPE '\' OR LOWER(component) LIKE ? ESCAPE '\' OR LOWER(source_file) LIKE ? ESCAPE '\' OR LOWER(source_func) LIKE ? ESCAPE '\' OR LOWER(COALESCE(fields_json, '{}')) LIKE ? ESCAPE '\'
 		  )
 		ORDER BY event_time DESC, event_id DESC
 		LIMIT ?
@@ -190,6 +208,9 @@ func (s *DuckDBService) KeywordSearch(req KeywordSearchRequest) (KeywordSearchRe
 			return KeywordSearchResult{}, err
 		}
 		res.Events = append(res.Events, ev)
+	}
+	if err := rows.Err(); err != nil {
+		return KeywordSearchResult{}, err
 	}
 	return res, nil
 }
@@ -227,6 +248,9 @@ func (s *DuckDBService) SourceHotspots(req SourceHotspotsRequest) (SourceHotspot
 		}
 		res.Rows = append(res.Rows, sc)
 	}
+	if err := rows.Err(); err != nil {
+		return SourceHotspotsResult{}, err
+	}
 	return res, nil
 }
 
@@ -259,6 +283,9 @@ func (s *DuckDBService) TimeWindowSummary(req TimeWindowSummaryRequest) (TimeWin
 		res.LevelCounts[level] = c
 	}
 	rows.Close()
+	if err := rows.Err(); err != nil {
+		return TimeWindowSummaryResult{}, err
+	}
 
 	topRows, err := s.db.Query(`
 		SELECT dedup_key, COUNT(*)
@@ -279,8 +306,11 @@ func (s *DuckDBService) TimeWindowSummary(req TimeWindowSummaryRequest) (TimeWin
 		}
 		res.TopKeys = append(res.TopKeys, d)
 	}
+	if err := topRows.Err(); err != nil {
+		return TimeWindowSummaryResult{}, err
+	}
 
-	_ = s.db.QueryRow(`SELECT COALESCE(MAX(event_time), TIMESTAMP '1970-01-01') FROM log_events WHERE run_id = ? AND process_name = ?`, runID, req.ProcessName).Scan(&res.LastEventAt)
+	_ = s.db.QueryRow(`SELECT COALESCE(MAX(event_time), TIMESTAMP '1970-01-01') FROM log_events WHERE run_id = ? AND process_name = ? AND event_time >= ?`, runID, req.ProcessName, req.Since).Scan(&res.LastEventAt)
 	return res, nil
 }
 

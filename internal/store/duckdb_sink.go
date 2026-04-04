@@ -102,12 +102,15 @@ func (s *DuckDBSink) BeginRun(ctx context.Context, run RunMeta) error {
 
 	// v1 lifecycle policy: keep only most recent run.
 	if _, err := tx.ExecContext(ctx, `DELETE FROM runs;`); err != nil {
+		s.errors.Add(1)
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM log_events;`); err != nil {
+		s.errors.Add(1)
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM log_dedup;`); err != nil {
+		s.errors.Add(1)
 		return err
 	}
 
@@ -123,10 +126,6 @@ func (s *DuckDBSink) BeginRun(ctx context.Context, run RunMeta) error {
 		return err
 	}
 	s.beginRuns.Add(1)
-	if err := s.analyze(ctx); err != nil {
-		s.errors.Add(1)
-		return err
-	}
 	return nil
 }
 
