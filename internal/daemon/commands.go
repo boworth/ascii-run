@@ -11,6 +11,44 @@ import (
 	"github.com/bo/ascii/internal/store"
 )
 
+// dispatch
+func (d *Daemon) handleRequest(req Request) Response {
+	switch req.Cmd {
+	case "run":
+		return d.cmdRun(req.Name, req.Profile, req.Args, req.Debug)
+	case "stop":
+		return d.cmdStop(req.Name)
+	case "restart":
+		return d.cmdRestart(req.Name)
+	case "status":
+		return d.cmdStatus()
+	case "status_one":
+		return d.cmdStatusOne(req.Name)
+	case "kill_ghost":
+		return d.cmdKillGhost(req.PID)
+	case "reload":
+		return d.cmdReload()
+	case "metrics":
+		return d.cmdMetrics()
+	case "trace_set":
+		if len(req.Args) == 0 {
+			return Response{OK: false, Error: "missing function name"}
+		}
+		return d.cmdTraceSet(req.Name, req.Args[0])
+	case "trace_list":
+		return d.cmdTraceList(req.Name)
+	case "trace_clear":
+		id := constants.TraceClearAll
+		if len(req.Args) > 0 {
+			id = req.Args[0]
+		}
+		return d.cmdTraceClear(req.Name, id)
+	default:
+		return Response{OK: false, Error: fmt.Sprintf("unknown command: %s", req.Cmd)}
+	}
+}
+
+// command helpers
 func (d *Daemon) processByName(name string) (*process.Process, Response, bool) {
 	d.mu.Lock()
 	p, ok := d.processes[name]
@@ -73,6 +111,7 @@ func (d *Daemon) beginRunStore(name, runID string, p *process.Process) error {
 	})
 }
 
+// process lifecycle + status commands
 func (d *Daemon) cmdRun(name string, profile string, extraArgs []string, debug bool) Response {
 	p, resp, ok := d.processByName(name)
 	if !ok {
@@ -297,6 +336,7 @@ func (d *Daemon) cmdReload() Response {
 	return Response{OK: true}
 }
 
+// operational commands
 func (d *Daemon) cmdMetrics() Response {
 	metrics := map[string]interface{}{
 		"route": map[string]int64{
@@ -316,6 +356,7 @@ func (d *Daemon) cmdMetrics() Response {
 	return Response{OK: true, Data: metrics}
 }
 
+// trace commands
 func (d *Daemon) cmdTraceSet(name, funcName string) Response {
 	p, resp, ok := d.debugProcessByName(name, true)
 	if !ok {
