@@ -71,6 +71,44 @@ func (d *Daemon) debugProcessByName(name string, includeHint bool) (*process.Pro
 	return p, Response{}, true
 }
 
+func (d *Daemon) registerRun(name string, p *process.Process, replacedPID int) (pid int, runID string) {
+	pid = p.GetPID()
+	runID = newRunID(name)
+	d.mu.Lock()
+	if replacedPID > 0 {
+		delete(d.pidIndex, replacedPID)
+	}
+	d.pidIndex[pid] = p
+	d.runIDs[name] = runID
+	d.mu.Unlock()
+	return pid, runID
+}
+
+func (d *Daemon) unregisterRun(name string, pid int) {
+	d.mu.Lock()
+	if pid > 0 {
+		delete(d.pidIndex, pid)
+	}
+	delete(d.runIDs, name)
+	d.mu.Unlock()
+}
+
+func (d *Daemon) beginRunStore(name, runID string, p *process.Process) error {
+	if d.ingestor == nil {
+		return nil
+	}
+	gitCommit, gitBranch, gitDirty := gitContextForPath(p.Config.Path)
+	return d.ingestor.BeginRun(store.RunMeta{
+		RunID:       runID,
+		ProcessName: name,
+		StartedAt:   time.Now(),
+		Status:      constants.RunStatusRunning,
+		GitCommit:   gitCommit,
+		GitBranch:   gitBranch,
+		GitDirty:    gitDirty,
+	})
+}
+
 func (d *Daemon) cmdRun(name string, profile string, extraArgs []string, debug bool) Response {
 	p, resp, ok := d.processByName(name)
 	if !ok {
@@ -120,32 +158,11 @@ func (d *Daemon) cmdRun(name string, profile string, extraArgs []string, debug b
 		return Response{OK: false, Error: startErr.Error()}
 	}
 
-	gitCommit, gitBranch, gitDirty := gitContextForPath(p.Config.Path)
-
-	pid := p.GetPID()
-	runID := newRunID(name)
-	d.mu.Lock()
-	d.pidIndex[pid] = p
-	d.runIDs[name] = runID
-	d.mu.Unlock()
-
-	if d.ingestor != nil {
-		if err := d.ingestor.BeginRun(store.RunMeta{
-			RunID:       runID,
-			ProcessName: name,
-			StartedAt:   time.Now(),
-			Status:      constants.RunStatusRunning,
-			GitCommit:   gitCommit,
-			GitBranch:   gitBranch,
-			GitDirty:    gitDirty,
-		}); err != nil {
-			_ = p.Stop()
-			d.mu.Lock()
-			delete(d.pidIndex, pid)
-			delete(d.runIDs, name)
-			d.mu.Unlock()
-			return Response{OK: false, Error: fmt.Sprintf("failed to initialize run store: %v", err)}
-		}
+	pid, runID := d.registerRun(name, p, 0)
+	if err := d.beginRunStore(name, runID, p); err != nil {
+		_ = p.Stop()
+		d.unregisterRun(name, pid)
+		return Response{OK: false, Error: fmt.Sprintf("failed to initialize run store: %v", err)}
 	}
 
 	return Response{OK: true, Data: map[string]interface{}{"pid": pid, "run_id": runID}}
@@ -209,36 +226,11 @@ func (d *Daemon) cmdRestart(name string) Response {
 		})
 	}
 
-	gitCommit, gitBranch, gitDirty := gitContextForPath(p.Config.Path)
-
-	newPID := p.GetPID()
-	runID := newRunID(name)
-	d.mu.Lock()
-	if oldPID > 0 {
-		delete(d.pidIndex, oldPID)
-	}
-	d.pidIndex[newPID] = p
-	d.runIDs[name] = runID
-	d.mu.Unlock()
-
-	if d.ingestor != nil {
-		if err := d.ingestor.BeginRun(store.RunMeta{
-			RunID:       runID,
-			ProcessName: name,
-			StartedAt:   time.Now(),
-			Status:      constants.RunStatusRunning,
-			GitCommit:   gitCommit,
-			GitBranch:   gitBranch,
-			GitDirty:    gitDirty,
-		}); err != nil {
-			_ = p.Stop()
-			curPID := p.GetPID()
-			d.mu.Lock()
-			delete(d.pidIndex, curPID)
-			delete(d.runIDs, name)
-			d.mu.Unlock()
-			return Response{OK: false, Error: fmt.Sprintf("failed to initialize run store after restart: %v", err)}
-		}
+	newPID, runID := d.registerRun(name, p, oldPID)
+	if err := d.beginRunStore(name, runID, p); err != nil {
+		_ = p.Stop()
+		d.unregisterRun(name, p.GetPID())
+		return Response{OK: false, Error: fmt.Sprintf("failed to initialize run store after restart: %v", err)}
 	}
 
 	return Response{OK: true, Data: map[string]interface{}{"pid": newPID, "run_id": runID}}
