@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"fmt"
+	"sort"
 	"strconv"
 	"time"
 
@@ -11,95 +12,117 @@ import (
 	"github.com/bo/ascii/internal/store"
 )
 
-// dispatch
 func (d *Daemon) handleRequest(req Request) Response {
 	switch req.Cmd {
-	case "run":
+	case CmdRun:
 		return d.cmdRun(req.Name, req.Profile, req.Args, req.Debug)
-	case "stop":
+	case CmdStop:
 		return d.cmdStop(req.Name)
-	case "restart":
+	case CmdRestart:
 		return d.cmdRestart(req.Name)
-	case "status":
+	case CmdStatus:
 		return d.cmdStatus()
-	case "status_one":
+	case CmdStatusOne:
 		return d.cmdStatusOne(req.Name)
-	case "kill_ghost":
+	case CmdKillGhost:
 		return d.cmdKillGhost(req.PID)
-	case "reload":
+	case CmdReload:
 		return d.cmdReload()
-	case "metrics":
+	case CmdMetrics:
 		return d.cmdMetrics()
-	case "trace_set":
+	case CmdTraceSet:
 		if len(req.Args) == 0 {
 			return Response{OK: false, Error: "missing function name"}
 		}
 		return d.cmdTraceSet(req.Name, req.Args[0])
-	case "trace_list":
+	case CmdTraceList:
 		return d.cmdTraceList(req.Name)
-	case "trace_clear":
-		id := constants.TraceClearAll
+	case CmdTraceClear:
+		tracepointID := constants.TraceClearAll
 		if len(req.Args) > 0 {
-			id = req.Args[0]
+			tracepointID = req.Args[0]
 		}
-		return d.cmdTraceClear(req.Name, id)
+		return d.cmdTraceClear(req.Name, tracepointID)
 	default:
 		return Response{OK: false, Error: fmt.Sprintf("unknown command: %s", req.Cmd)}
 	}
 }
 
-// command helpers
 func (d *Daemon) processByName(name string) (*process.Process, Response, bool) {
 	d.mu.Lock()
-	p, ok := d.processes[name]
+	proc, exists := d.processes[name]
 	d.mu.Unlock()
-	if !ok {
+	if !exists {
 		return nil, Response{OK: false, Error: fmt.Sprintf("unknown process: %s", name)}, false
 	}
-	return p, Response{}, true
+	return proc, Response{}, true
 }
 
 func (d *Daemon) debugProcessByName(name string, includeHint bool) (*process.Process, Response, bool) {
-	p, resp, ok := d.processByName(name)
+	proc, resp, ok := d.processByName(name)
 	if !ok {
 		return nil, resp, false
 	}
-	if !p.IsDebugMode() {
-		if includeHint {
-			return nil, Response{OK: false, Error: fmt.Sprintf("process %s is not in debug mode (use: ascii run --debug %s)", name, name)}, false
-		}
-		return nil, Response{OK: false, Error: fmt.Sprintf("process %s is not in debug mode", name)}, false
+	if proc.IsDebugMode() {
+		return proc, Response{}, true
 	}
-	return p, Response{}, true
+
+	if includeHint {
+		return nil, Response{
+			OK:    false,
+			Error: fmt.Sprintf("process %s is not in debug mode (use: ascii run --debug %s)", name, name),
+		}, false
+	}
+	return nil, Response{OK: false, Error: fmt.Sprintf("process %s is not in debug mode", name)}, false
 }
 
-func (d *Daemon) registerRun(name string, p *process.Process, replacedPID int) (pid int, runID string) {
-	pid = p.GetPID()
+func processSnapshotToInfo(snapshot process.Snapshot) ProcessInfo {
+	info := ProcessInfo{
+		Name:     snapshot.Name,
+		State:    snapshot.State.String(),
+		PID:      snapshot.PID,
+		Lang:     snapshot.Lang,
+		ExitCode: snapshot.ExitCode,
+		Restarts: snapshot.Restarts,
+	}
+	if !snapshot.StartedAt.IsZero() {
+		info.StartedAt = snapshot.StartedAt.Format(constants.TimeFormatHMS)
+	}
+	return info
+}
+
+func (d *Daemon) registerRun(name string, proc *process.Process, replacedPID int) (pid int, runID string) {
+	pid = proc.GetPID()
 	runID = newRunID(name)
+
 	d.mu.Lock()
+	defer d.mu.Unlock()
+
 	if replacedPID > 0 {
 		delete(d.pidIndex, replacedPID)
 	}
-	d.pidIndex[pid] = p
+	d.pidIndex[pid] = proc
 	d.runIDs[name] = runID
-	d.mu.Unlock()
+
 	return pid, runID
 }
 
 func (d *Daemon) unregisterRun(name string, pid int) {
 	d.mu.Lock()
+	defer d.mu.Unlock()
+
 	if pid > 0 {
 		delete(d.pidIndex, pid)
 	}
 	delete(d.runIDs, name)
-	d.mu.Unlock()
 }
 
-func (d *Daemon) beginRunStore(name, runID string, p *process.Process) error {
+func (d *Daemon) beginRunStore(name, runID string, proc *process.Process) error {
 	if d.ingestor == nil {
 		return nil
 	}
-	gitCommit, gitBranch, gitDirty := gitContextForPath(p.Config.Path)
+
+	gitCommit, gitBranch, gitDirty := gitContextForPath(proc.Config.Path)
 	return d.ingestor.BeginRun(store.RunMeta{
 		RunID:       runID,
 		ProcessName: name,
@@ -111,32 +134,32 @@ func (d *Daemon) beginRunStore(name, runID string, p *process.Process) error {
 	})
 }
 
-// process lifecycle + status commands
-func (d *Daemon) cmdRun(name string, profile string, extraArgs []string, debug bool) Response {
-	p, resp, ok := d.processByName(name)
+func (d *Daemon) cmdRun(name, profile string, extraArgs []string, debug bool) Response {
+	proc, resp, ok := d.processByName(name)
 	if !ok {
 		return resp
 	}
 
-	// validate profile exists if specified
 	if profile != "" && profile != "--" {
-		if _, ok := p.Config.Args[profile]; !ok {
-			available := make([]string, 0, len(p.Config.Args))
-			for k := range p.Config.Args {
-				available = append(available, k)
+		if _, exists := proc.Config.Args[profile]; !exists {
+			availableProfiles := make([]string, 0, len(proc.Config.Args))
+			for profileName := range proc.Config.Args {
+				availableProfiles = append(availableProfiles, profileName)
 			}
-			if len(available) == 0 {
+			sort.Strings(availableProfiles)
+			if len(availableProfiles) == 0 {
 				return Response{OK: false, Error: fmt.Sprintf("no arg profiles configured for %s", name)}
 			}
-			return Response{OK: false, Error: fmt.Sprintf("unknown arg profile %q for %s. Available: %v", profile, name, available)}
+			return Response{
+				OK:    false,
+				Error: fmt.Sprintf("unknown arg profile %q for %s. Available: %v", profile, name, availableProfiles),
+			}
 		}
 	}
 
-	// resolve the run command with profile/args
-	p.SetRunCmd(p.Config.ResolveRunCmd(profile, extraArgs))
+	proc.SetRunCmd(proc.Config.ResolveRunCmd(profile, extraArgs))
 
-	// ghost detection
-	ghostPID, _ := process.FindGhostPID(p.Config)
+	ghostPID, _ := process.FindGhostPID(proc.Config)
 	if ghostPID > 0 {
 		return Response{
 			OK:    false,
@@ -145,25 +168,23 @@ func (d *Daemon) cmdRun(name string, profile string, extraArgs []string, debug b
 		}
 	}
 
-	// build
-	if err := p.Build(); err != nil {
+	if err := proc.Build(); err != nil {
 		return Response{OK: false, Error: err.Error()}
 	}
 
-	// start
 	var startErr error
 	if debug {
-		startErr = p.StartDebug()
+		startErr = proc.StartDebug()
 	} else {
-		startErr = p.Start()
+		startErr = proc.Start()
 	}
 	if startErr != nil {
 		return Response{OK: false, Error: startErr.Error()}
 	}
 
-	pid, runID := d.registerRun(name, p, 0)
-	if err := d.beginRunStore(name, runID, p); err != nil {
-		_ = p.Stop()
+	pid, runID := d.registerRun(name, proc, 0)
+	if err := d.beginRunStore(name, runID, proc); err != nil {
+		_ = proc.Stop()
 		d.unregisterRun(name, pid)
 		return Response{OK: false, Error: fmt.Sprintf("failed to initialize run store: %v", err)}
 	}
@@ -172,13 +193,13 @@ func (d *Daemon) cmdRun(name string, profile string, extraArgs []string, debug b
 }
 
 func (d *Daemon) cmdStop(name string) Response {
-	p, resp, ok := d.processByName(name)
+	proc, resp, ok := d.processByName(name)
 	if !ok {
 		return resp
 	}
 
-	pid := p.GetPID()
-	if err := p.Stop(); err != nil {
+	pid := proc.GetPID()
+	if err := proc.Stop(); err != nil {
 		return Response{OK: false, Error: err.Error()}
 	}
 
@@ -204,22 +225,21 @@ func (d *Daemon) cmdStop(name string) Response {
 }
 
 func (d *Daemon) cmdRestart(name string) Response {
-	p, resp, ok := d.processByName(name)
+	proc, resp, ok := d.processByName(name)
 	if !ok {
 		return resp
 	}
 
-	oldPID := p.GetPID()
+	oldPID := proc.GetPID()
 
 	d.mu.Lock()
 	oldRunID := d.runIDs[name]
 	d.mu.Unlock()
 
-	if err := p.Restart(); err != nil {
+	if err := proc.Restart(); err != nil {
 		return Response{OK: false, Error: err.Error()}
 	}
 
-	// end the old run before starting a new one
 	if d.ingestor != nil && oldRunID != "" {
 		_ = d.ingestor.EndRun(store.RunMeta{
 			RunID:       oldRunID,
@@ -229,10 +249,10 @@ func (d *Daemon) cmdRestart(name string) Response {
 		})
 	}
 
-	newPID, runID := d.registerRun(name, p, oldPID)
-	if err := d.beginRunStore(name, runID, p); err != nil {
-		_ = p.Stop()
-		d.unregisterRun(name, p.GetPID())
+	newPID, runID := d.registerRun(name, proc, oldPID)
+	if err := d.beginRunStore(name, runID, proc); err != nil {
+		_ = proc.Stop()
+		d.unregisterRun(name, proc.GetPID())
 		return Response{OK: false, Error: fmt.Sprintf("failed to initialize run store after restart: %v", err)}
 	}
 
@@ -241,52 +261,26 @@ func (d *Daemon) cmdRestart(name string) Response {
 
 func (d *Daemon) cmdStatus() Response {
 	d.mu.Lock()
-	procs := make([]*process.Process, 0, len(d.processes))
-	for _, p := range d.processes {
-		procs = append(procs, p)
+	processes := make([]*process.Process, 0, len(d.processes))
+	for _, proc := range d.processes {
+		processes = append(processes, proc)
 	}
 	d.mu.Unlock()
 
-	infos := make([]ProcessInfo, 0, len(procs))
-	for _, p := range procs {
-		snap := p.Info()
-		info := ProcessInfo{
-			Name:     snap.Name,
-			State:    snap.State.String(),
-			PID:      snap.PID,
-			Lang:     snap.Lang,
-			ExitCode: snap.ExitCode,
-			Restarts: snap.Restarts,
-		}
-		if !snap.StartedAt.IsZero() {
-			info.StartedAt = snap.StartedAt.Format(constants.TimeFormatHMS)
-		}
-		infos = append(infos, info)
+	infos := make([]ProcessInfo, 0, len(processes))
+	for _, proc := range processes {
+		infos = append(infos, processSnapshotToInfo(proc.Info()))
 	}
 
 	return Response{OK: true, Data: infos}
 }
 
 func (d *Daemon) cmdStatusOne(name string) Response {
-	p, resp, ok := d.processByName(name)
+	proc, resp, ok := d.processByName(name)
 	if !ok {
 		return resp
 	}
-
-	snap := p.Info()
-	info := ProcessInfo{
-		Name:     snap.Name,
-		State:    snap.State.String(),
-		PID:      snap.PID,
-		Lang:     snap.Lang,
-		ExitCode: snap.ExitCode,
-		Restarts: snap.Restarts,
-	}
-	if !snap.StartedAt.IsZero() {
-		info.StartedAt = snap.StartedAt.Format(constants.TimeFormatHMS)
-	}
-
-	return Response{OK: true, Data: info}
+	return Response{OK: true, Data: processSnapshotToInfo(proc.Info())}
 }
 
 func (d *Daemon) cmdKillGhost(pid int) Response {
@@ -306,37 +300,38 @@ func (d *Daemon) cmdReload() Response {
 	}
 
 	d.mu.Lock()
+	defer d.mu.Unlock()
+
 	d.cfg = cfg
-	// add new processes, keep existing ones
-	for name, pcfg := range cfg.Processes {
-		if _, exists := d.processes[name]; !exists {
-			d.processes[name] = process.New(name, pcfg)
-		} else {
-			// update config for existing process (only if stopped)
-			if d.processes[name].GetState() == process.StateStopped {
-				d.processes[name].Config = pcfg
-			}
+
+	for name, processConfig := range cfg.Processes {
+		existing, exists := d.processes[name]
+		if !exists {
+			d.processes[name] = process.New(name, processConfig)
+			continue
+		}
+		if existing.GetState() == process.StateStopped {
+			existing.Config = processConfig
 		}
 	}
-	// refresh PID index for currently running processes
+
 	d.pidIndex = make(map[int]*process.Process)
-	for _, p := range d.processes {
-		snap := p.Info()
-		if snap.PID > 0 && snap.State == process.StateRunning {
-			d.pidIndex[snap.PID] = p
+	for _, proc := range d.processes {
+		snapshot := proc.Info()
+		if snapshot.State == process.StateRunning && snapshot.PID > 0 {
+			d.pidIndex[snapshot.PID] = proc
 		}
 	}
+
 	for name := range d.runIDs {
 		if _, exists := d.processes[name]; !exists {
 			delete(d.runIDs, name)
 		}
 	}
-	d.mu.Unlock()
 
 	return Response{OK: true}
 }
 
-// operational commands
 func (d *Daemon) cmdMetrics() Response {
 	metrics := map[string]interface{}{
 		"route": map[string]int64{
@@ -356,67 +351,70 @@ func (d *Daemon) cmdMetrics() Response {
 	return Response{OK: true, Data: metrics}
 }
 
-// trace commands
-func (d *Daemon) cmdTraceSet(name, funcName string) Response {
-	p, resp, ok := d.debugProcessByName(name, true)
+func (d *Daemon) cmdTraceSet(name, functionName string) Response {
+	proc, resp, ok := d.debugProcessByName(name, true)
 	if !ok {
 		return resp
 	}
-	dc := p.DelveClient()
-	if dc == nil {
+	delve := proc.DelveClient()
+	if delve == nil {
 		return Response{OK: false, Error: "delve client not available"}
 	}
-	tp, err := dc.SetTracepoint(funcName)
+
+	tracepoint, err := delve.SetTracepoint(functionName)
 	if err != nil {
 		return Response{OK: false, Error: err.Error()}
 	}
-	return Response{OK: true, Data: map[string]interface{}{"id": tp.ID, "func": tp.FuncName}}
+
+	return Response{OK: true, Data: map[string]interface{}{"id": tracepoint.ID, "func": tracepoint.FuncName}}
 }
 
 func (d *Daemon) cmdTraceList(name string) Response {
-	p, resp, ok := d.debugProcessByName(name, false)
+	proc, resp, ok := d.debugProcessByName(name, false)
 	if !ok {
 		return resp
 	}
-	dc := p.DelveClient()
-	if dc == nil {
+	delve := proc.DelveClient()
+	if delve == nil {
 		return Response{OK: false, Error: "delve client not available"}
 	}
-	tps, err := dc.ListTracepoints()
+
+	tracepoints, err := delve.ListTracepoints()
 	if err != nil {
 		return Response{OK: false, Error: err.Error()}
 	}
-	var list []map[string]interface{}
-	for _, tp := range tps {
-		list = append(list, map[string]interface{}{
-			"id":        tp.ID,
-			"func":      tp.FuncName,
-			"hit_count": tp.HitCount,
+
+	result := make([]map[string]interface{}, 0, len(tracepoints))
+	for _, tracepoint := range tracepoints {
+		result = append(result, map[string]interface{}{
+			"id":        tracepoint.ID,
+			"func":      tracepoint.FuncName,
+			"hit_count": tracepoint.HitCount,
 		})
 	}
-	return Response{OK: true, Data: list}
+	return Response{OK: true, Data: result}
 }
 
-func (d *Daemon) cmdTraceClear(name, idStr string) Response {
-	p, resp, ok := d.debugProcessByName(name, false)
+func (d *Daemon) cmdTraceClear(name, tracepointID string) Response {
+	proc, resp, ok := d.debugProcessByName(name, false)
 	if !ok {
 		return resp
 	}
-	dc := p.DelveClient()
-	if dc == nil {
+	delve := proc.DelveClient()
+	if delve == nil {
 		return Response{OK: false, Error: "delve client not available"}
 	}
 
 	id := -1 // clear all
-	if idStr != constants.TraceClearAll {
-		var err error
-		id, err = strconv.Atoi(idStr)
+	if tracepointID != constants.TraceClearAll {
+		parsed, err := strconv.Atoi(tracepointID)
 		if err != nil {
-			return Response{OK: false, Error: fmt.Sprintf("invalid tracepoint id: %s", idStr)}
+			return Response{OK: false, Error: fmt.Sprintf("invalid tracepoint id: %s", tracepointID)}
 		}
+		id = parsed
 	}
 
-	if err := dc.ClearTracepoint(id); err != nil {
+	if err := delve.ClearTracepoint(id); err != nil {
 		return Response{OK: false, Error: err.Error()}
 	}
 	return Response{OK: true}

@@ -6,30 +6,36 @@ import (
 	"net"
 )
 
-func (d *Daemon) handleConn(conn net.Conn) {
+func (d *Daemon) handleConnection(conn net.Conn) {
 	decoder := json.NewDecoder(conn)
 	var req Request
 	if err := decoder.Decode(&req); err != nil {
 		if err != io.EOF {
-			writeResponse(conn, Response{OK: false, Error: "invalid request"})
+			_ = writeResponse(conn, Response{OK: false, Error: "invalid request"})
 		}
-		conn.Close()
+		_ = conn.Close()
 		return
 	}
 
-	// attach is special — long-lived streaming connection
-	if req.Cmd == "attach" {
+	// Attach is long-lived and streams log events after the initial response.
+	if req.Cmd == CmdAttach {
 		d.handleAttach(conn, req.Name)
 		return
 	}
 
 	defer conn.Close()
 	resp := d.handleRequest(req)
-	writeResponse(conn, resp)
+	_ = writeResponse(conn, resp)
 }
 
-func writeResponse(conn net.Conn, resp Response) {
-	data, _ := json.Marshal(resp)
-	conn.Write(data)
-	conn.Write([]byte("\n"))
+func writeResponse(conn net.Conn, resp Response) error {
+	data, err := json.Marshal(resp)
+	if err != nil {
+		return err
+	}
+	if _, err := conn.Write(data); err != nil {
+		return err
+	}
+	_, err = conn.Write([]byte("\n"))
+	return err
 }

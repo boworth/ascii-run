@@ -13,7 +13,10 @@ import (
 	_ "github.com/marcboeker/go-duckdb"
 )
 
-const duckdbDriverName = "duckdb"
+const (
+	duckdbDriverName  = "duckdb"
+	defaultRetainRuns = 10
+)
 
 type DuckDBSink struct {
 	db         *sql.DB
@@ -37,6 +40,16 @@ type SinkStats struct {
 	Errors       int64
 }
 
+type DuckDBConfig struct {
+	Path       string
+	RetainRuns int
+}
+
+type migration struct {
+	id  string
+	sql string
+}
+
 func (s *DuckDBSink) Stats() SinkStats {
 	if s == nil {
 		return SinkStats{}
@@ -51,11 +64,6 @@ func (s *DuckDBSink) Stats() SinkStats {
 	}
 }
 
-type DuckDBConfig struct {
-	Path       string
-	RetainRuns int
-}
-
 func NewDuckDBSink(cfg DuckDBConfig) (*DuckDBSink, error) {
 	if cfg.Path == "" {
 		return nil, fmt.Errorf("duckdb path is required")
@@ -63,6 +71,7 @@ func NewDuckDBSink(cfg DuckDBConfig) (*DuckDBSink, error) {
 	if err := os.MkdirAll(filepath.Dir(cfg.Path), constants.DirPerm); err != nil {
 		return nil, fmt.Errorf("create duckdb dir: %w", err)
 	}
+
 	db, err := sql.Open(duckdbDriverName, cfg.Path)
 	if err != nil {
 		return nil, fmt.Errorf("open duckdb: %w", err)
@@ -74,15 +83,16 @@ func NewDuckDBSink(cfg DuckDBConfig) (*DuckDBSink, error) {
 
 	retainRuns := cfg.RetainRuns
 	if retainRuns <= 0 {
-		retainRuns = 10
+		retainRuns = defaultRetainRuns
 	}
 
-	s := &DuckDBSink{db: db, retainRuns: retainRuns}
-	if err := s.migrate(context.Background()); err != nil {
+	sink := &DuckDBSink{db: db, retainRuns: retainRuns}
+	if err := sink.migrate(context.Background()); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
-	return s, nil
+
+	return sink, nil
 }
 
 func (s *DuckDBSink) Close() error {
@@ -94,8 +104,7 @@ func (s *DuckDBSink) Close() error {
 
 func (s *DuckDBSink) BeginRun(ctx context.Context, run RunMeta) error {
 	if run.RunID == "" || run.ProcessName == "" {
-		s.errors.Add(1)
-		return fmt.Errorf("run metadata incomplete")
+		return s.fail(fmt.Errorf("run metadata incomplete"))
 	}
 	if run.StartedAt.IsZero() {
 		run.StartedAt = time.Now()
@@ -103,65 +112,20 @@ func (s *DuckDBSink) BeginRun(ctx context.Context, run RunMeta) error {
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		s.errors.Add(1)
-		return fmt.Errorf("begin run tx: %w", err)
+		return s.fail(fmt.Errorf("begin run tx: %w", err))
 	}
 	defer tx.Rollback()
 
-	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO runs (run_id, process_name, started_at, ended_at, status, git_commit, git_branch, git_dirty)
-		VALUES (?, ?, ?, NULL, ?, ?, ?, ?)
-	`, run.RunID, run.ProcessName, run.StartedAt, statusOrDefault(run.Status, constants.RunStatusRunning), run.GitCommit, run.GitBranch, run.GitDirty); err != nil {
-		s.errors.Add(1)
-		return fmt.Errorf("insert run: %w", err)
+	if err := s.insertRun(ctx, tx, run); err != nil {
+		return s.fail(err)
 	}
-
-	oldRows, err := tx.QueryContext(ctx, `
-		SELECT run_id
-		FROM runs
-		WHERE process_name = ?
-		ORDER BY started_at DESC
-		OFFSET ?
-	`, run.ProcessName, s.retainRuns)
-	if err != nil {
-		s.errors.Add(1)
-		return fmt.Errorf("query old runs: %w", err)
+	if err := s.pruneOldRuns(ctx, tx, run.ProcessName); err != nil {
+		return s.fail(err)
 	}
-	defer oldRows.Close()
-
-	var pruneRunIDs []string
-	for oldRows.Next() {
-		var runID string
-		if err := oldRows.Scan(&runID); err != nil {
-			s.errors.Add(1)
-			return fmt.Errorf("scan old run id: %w", err)
-		}
-		pruneRunIDs = append(pruneRunIDs, runID)
-	}
-	if err := oldRows.Err(); err != nil {
-		s.errors.Add(1)
-		return fmt.Errorf("iterate old runs: %w", err)
-	}
-
-	for _, pruneRunID := range pruneRunIDs {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM log_events WHERE run_id = ? AND process_name = ?`, pruneRunID, run.ProcessName); err != nil {
-			s.errors.Add(1)
-			return fmt.Errorf("prune events for run %s: %w", pruneRunID, err)
-		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM log_dedup WHERE run_id = ? AND process_name = ?`, pruneRunID, run.ProcessName); err != nil {
-			s.errors.Add(1)
-			return fmt.Errorf("prune dedup for run %s: %w", pruneRunID, err)
-		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM runs WHERE run_id = ? AND process_name = ?`, pruneRunID, run.ProcessName); err != nil {
-			s.errors.Add(1)
-			return fmt.Errorf("prune run %s: %w", pruneRunID, err)
-		}
-	}
-
 	if err := tx.Commit(); err != nil {
-		s.errors.Add(1)
-		return fmt.Errorf("commit begin run: %w", err)
+		return s.fail(fmt.Errorf("commit begin run: %w", err))
 	}
+
 	s.beginRuns.Add(1)
 	return nil
 }
@@ -173,99 +137,180 @@ func (s *DuckDBSink) EndRun(ctx context.Context, run RunMeta) error {
 	if run.EndedAt.IsZero() {
 		run.EndedAt = time.Now()
 	}
+
 	_, err := s.db.ExecContext(ctx, `
 		UPDATE runs
 		SET ended_at = ?, status = ?
 		WHERE run_id = ?
 	`, run.EndedAt, statusOrDefault(run.Status, constants.RunStatusStopped), run.RunID)
 	if err != nil {
-		s.errors.Add(1)
-		return fmt.Errorf("update run %s: %w", run.RunID, err)
+		return s.fail(fmt.Errorf("update run %s: %w", run.RunID, err))
 	}
+
 	s.endRuns.Add(1)
 	return nil
 }
 
-func (s *DuckDBSink) Flush(ctx context.Context, b Batch) error {
-	if len(b.Events) == 0 && len(b.DedupUpserts) == 0 {
+func (s *DuckDBSink) Flush(ctx context.Context, batch Batch) error {
+	if len(batch.Events) == 0 && len(batch.DedupUpserts) == 0 {
 		return nil
 	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		s.errors.Add(1)
-		return fmt.Errorf("flush tx: %w", err)
+		return s.fail(fmt.Errorf("flush tx: %w", err))
 	}
 	defer tx.Rollback()
 
-	if len(b.Events) > 0 {
-		stmt, err := tx.PrepareContext(ctx, `
-			INSERT INTO log_events (
-				event_id, run_id, process_name, process_pid, event_time, ingested_at,
-				level, entry_type, component, message, source_file, source_line, source_func,
-				fields_json, dedup_key
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		`)
-		if err != nil {
-			s.errors.Add(1)
-			return fmt.Errorf("prepare event insert: %w", err)
-		}
-		for _, ev := range b.Events {
-			if _, err := stmt.ExecContext(ctx,
-				ev.EventID, ev.RunID, ev.ProcessName, ev.ProcessPID, ev.EventTime, ev.IngestedAt,
-				ev.Level, ev.EntryType, ev.Component, ev.Message, ev.SourceFile, ev.SourceLine, ev.SourceFunc,
-				ev.FieldsJSON, ev.DedupKey,
-			); err != nil {
-				_ = stmt.Close()
-				s.errors.Add(1)
-				return fmt.Errorf("exec event insert: %w", err)
-			}
-		}
-		if err := stmt.Close(); err != nil {
-			s.errors.Add(1)
-			return fmt.Errorf("close event stmt: %w", err)
-		}
+	if err := s.insertEvents(ctx, tx, batch.Events); err != nil {
+		return s.fail(err)
 	}
-
-	if len(b.DedupUpserts) > 0 {
-		stmt, err := tx.PrepareContext(ctx, `
-			INSERT INTO log_dedup (
-				run_id, process_name, dedup_key, message, source_file, source_func,
-				level, component, count, first_seen, last_seen, sample_fields_json
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-			ON CONFLICT (run_id, process_name, dedup_key) DO UPDATE SET
-				count = log_dedup.count + excluded.count,
-				first_seen = LEAST(log_dedup.first_seen, excluded.first_seen),
-				last_seen = GREATEST(log_dedup.last_seen, excluded.last_seen),
-				sample_fields_json = excluded.sample_fields_json
-		`)
-		if err != nil {
-			s.errors.Add(1)
-			return fmt.Errorf("prepare dedup upsert: %w", err)
-		}
-		for _, d := range b.DedupUpserts {
-			if _, err := stmt.ExecContext(ctx,
-				d.RunID, d.ProcessName, d.DedupKey, d.Message, d.SourceFile, d.SourceFunc,
-				d.Level, d.Component, d.Count, d.FirstSeen, d.LastSeen, d.SampleFieldsJSON,
-			); err != nil {
-				_ = stmt.Close()
-				s.errors.Add(1)
-				return fmt.Errorf("exec dedup upsert: %w", err)
-			}
-		}
-		if err := stmt.Close(); err != nil {
-			s.errors.Add(1)
-			return fmt.Errorf("close dedup stmt: %w", err)
-		}
+	if err := s.upsertDedup(ctx, tx, batch.DedupUpserts); err != nil {
+		return s.fail(err)
 	}
-
 	if err := tx.Commit(); err != nil {
-		s.errors.Add(1)
-		return fmt.Errorf("commit flush: %w", err)
+		return s.fail(fmt.Errorf("commit flush: %w", err))
 	}
+
 	s.flushBatches.Add(1)
-	s.flushEvents.Add(int64(len(b.Events)))
-	s.flushDedup.Add(int64(len(b.DedupUpserts)))
+	s.flushEvents.Add(int64(len(batch.Events)))
+	s.flushDedup.Add(int64(len(batch.DedupUpserts)))
+	return nil
+}
+
+func (s *DuckDBSink) insertRun(ctx context.Context, tx *sql.Tx, run RunMeta) error {
+	_, err := tx.ExecContext(ctx, `
+		INSERT INTO runs (run_id, process_name, started_at, ended_at, status, git_commit, git_branch, git_dirty)
+		VALUES (?, ?, ?, NULL, ?, ?, ?, ?)
+	`, run.RunID, run.ProcessName, run.StartedAt, statusOrDefault(run.Status, constants.RunStatusRunning), run.GitCommit, run.GitBranch, run.GitDirty)
+	if err != nil {
+		return fmt.Errorf("insert run: %w", err)
+	}
+	return nil
+}
+
+func (s *DuckDBSink) pruneOldRuns(ctx context.Context, tx *sql.Tx, processName string) error {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT run_id
+		FROM runs
+		WHERE process_name = ?
+		ORDER BY started_at DESC
+		OFFSET ?
+	`, processName, s.retainRuns)
+	if err != nil {
+		return fmt.Errorf("query old runs: %w", err)
+	}
+	defer rows.Close()
+
+	var staleRunIDs []string
+	for rows.Next() {
+		var runID string
+		if err := rows.Scan(&runID); err != nil {
+			return fmt.Errorf("scan old run id: %w", err)
+		}
+		staleRunIDs = append(staleRunIDs, runID)
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterate old runs: %w", err)
+	}
+
+	for _, staleRunID := range staleRunIDs {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM log_events WHERE run_id = ? AND process_name = ?`, staleRunID, processName); err != nil {
+			return fmt.Errorf("prune events for run %s: %w", staleRunID, err)
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM log_dedup WHERE run_id = ? AND process_name = ?`, staleRunID, processName); err != nil {
+			return fmt.Errorf("prune dedup for run %s: %w", staleRunID, err)
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM runs WHERE run_id = ? AND process_name = ?`, staleRunID, processName); err != nil {
+			return fmt.Errorf("prune run %s: %w", staleRunID, err)
+		}
+	}
+
+	return nil
+}
+
+func (s *DuckDBSink) insertEvents(ctx context.Context, tx *sql.Tx, events []CanonicalEvent) error {
+	if len(events) == 0 {
+		return nil
+	}
+
+	stmt, err := tx.PrepareContext(ctx, `
+		INSERT INTO log_events (
+			event_id, run_id, process_name, process_pid, event_time, ingested_at,
+			level, entry_type, component, message, source_file, source_line, source_func,
+			fields_json, dedup_key
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`)
+	if err != nil {
+		return fmt.Errorf("prepare event insert: %w", err)
+	}
+	defer stmt.Close()
+
+	for _, event := range events {
+		if _, err := stmt.ExecContext(ctx,
+			event.EventID,
+			event.RunID,
+			event.ProcessName,
+			event.ProcessPID,
+			event.EventTime,
+			event.IngestedAt,
+			event.Level,
+			event.EntryType,
+			event.Component,
+			event.Message,
+			event.SourceFile,
+			event.SourceLine,
+			event.SourceFunc,
+			event.FieldsJSON,
+			event.DedupKey,
+		); err != nil {
+			return fmt.Errorf("exec event insert: %w", err)
+		}
+	}
+
+	return nil
+}
+
+func (s *DuckDBSink) upsertDedup(ctx context.Context, tx *sql.Tx, dedupRows []DedupAggregate) error {
+	if len(dedupRows) == 0 {
+		return nil
+	}
+
+	stmt, err := tx.PrepareContext(ctx, `
+		INSERT INTO log_dedup (
+			run_id, process_name, dedup_key, message, source_file, source_func,
+			level, component, count, first_seen, last_seen, sample_fields_json
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT (run_id, process_name, dedup_key) DO UPDATE SET
+			count = log_dedup.count + excluded.count,
+			first_seen = LEAST(log_dedup.first_seen, excluded.first_seen),
+			last_seen = GREATEST(log_dedup.last_seen, excluded.last_seen),
+			sample_fields_json = excluded.sample_fields_json
+	`)
+	if err != nil {
+		return fmt.Errorf("prepare dedup upsert: %w", err)
+	}
+	defer stmt.Close()
+
+	for _, dedup := range dedupRows {
+		if _, err := stmt.ExecContext(ctx,
+			dedup.RunID,
+			dedup.ProcessName,
+			dedup.DedupKey,
+			dedup.Message,
+			dedup.SourceFile,
+			dedup.SourceFunc,
+			dedup.Level,
+			dedup.Component,
+			dedup.Count,
+			dedup.FirstSeen,
+			dedup.LastSeen,
+			dedup.SampleFieldsJSON,
+		); err != nil {
+			return fmt.Errorf("exec dedup upsert: %w", err)
+		}
+	}
+
 	return nil
 }
 
@@ -279,10 +324,56 @@ func (s *DuckDBSink) migrate(ctx context.Context) error {
 		return fmt.Errorf("create schema_migrations: %w", err)
 	}
 
-	migrations := []struct {
-		id  string
-		sql string
-	}{
+	for _, step := range duckDBMigrations() {
+		applied, err := s.isMigrationApplied(ctx, step.id)
+		if err != nil {
+			return err
+		}
+		if applied {
+			continue
+		}
+		if err := s.applyMigration(ctx, step); err != nil {
+			return err
+		}
+	}
+
+	return s.analyze(ctx)
+}
+
+func (s *DuckDBSink) isMigrationApplied(ctx context.Context, id string) (bool, error) {
+	var exists int
+	err := s.db.QueryRowContext(ctx, `SELECT 1 FROM schema_migrations WHERE id = ? LIMIT 1`, id).Scan(&exists)
+	if err == nil {
+		return true, nil
+	}
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	return false, fmt.Errorf("check migration %s: %w", id, err)
+}
+
+func (s *DuckDBSink) applyMigration(ctx context.Context, step migration) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.ExecContext(ctx, step.sql); err != nil {
+		return fmt.Errorf("apply migration %s: %w", step.id, err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations(id, applied_at) VALUES(?, ?)`, step.id, time.Now()); err != nil {
+		return fmt.Errorf("record migration %s: %w", step.id, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit migration %s: %w", step.id, err)
+	}
+
+	return nil
+}
+
+func duckDBMigrations() []migration {
+	return []migration{
 		{id: "0001_init", sql: `
 			CREATE TABLE IF NOT EXISTS runs (
 				run_id TEXT PRIMARY KEY,
@@ -357,32 +448,6 @@ func (s *DuckDBSink) migrate(ctx context.Context) error {
 			ALTER TABLE runs ADD COLUMN IF NOT EXISTS git_dirty BOOLEAN DEFAULT false;
 		`},
 	}
-
-	for _, m := range migrations {
-		var exists int
-		if err := s.db.QueryRowContext(ctx, `SELECT 1 FROM schema_migrations WHERE id = ? LIMIT 1`, m.id).Scan(&exists); err == nil {
-			continue
-		} else if err != sql.ErrNoRows {
-			return fmt.Errorf("check migration %s: %w", m.id, err)
-		}
-
-		tx, err := s.db.BeginTx(ctx, nil)
-		if err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, m.sql); err != nil {
-			_ = tx.Rollback()
-			return fmt.Errorf("apply migration %s: %w", m.id, err)
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations(id, applied_at) VALUES(?, ?)`, m.id, time.Now()); err != nil {
-			_ = tx.Rollback()
-			return fmt.Errorf("record migration %s: %w", m.id, err)
-		}
-		if err := tx.Commit(); err != nil {
-			return fmt.Errorf("commit migration %s: %w", m.id, err)
-		}
-	}
-	return s.analyze(ctx)
 }
 
 func (s *DuckDBSink) analyze(ctx context.Context) error {
@@ -393,6 +458,11 @@ func (s *DuckDBSink) analyze(ctx context.Context) error {
 		return fmt.Errorf("analyze log_dedup: %w", err)
 	}
 	return nil
+}
+
+func (s *DuckDBSink) fail(err error) error {
+	s.errors.Add(1)
+	return err
 }
 
 func statusOrDefault(v, fallback string) string {

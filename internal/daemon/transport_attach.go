@@ -2,48 +2,48 @@ package daemon
 
 import (
 	"encoding/json"
-	"fmt"
 	"net"
 
 	"github.com/bo/ascii/internal/process"
 )
 
-func (d *Daemon) handleAttach(conn net.Conn, name string) {
+func (d *Daemon) handleAttach(conn net.Conn, processName string) {
 	defer conn.Close()
 
-	d.mu.Lock()
-	p, ok := d.processes[name]
-	d.mu.Unlock()
+	proc, resp, ok := d.processByName(processName)
 	if !ok {
-		writeResponse(conn, Response{OK: false, Error: fmt.Sprintf("unknown process: %s", name)})
+		_ = writeResponse(conn, resp)
 		return
 	}
 
-	// send OK header so client knows we're streaming
-	writeResponse(conn, Response{OK: true, Data: map[string]string{"state": p.GetState().String()}})
+	// Signal stream start so the client can switch into attach mode.
+	if err := writeResponse(conn, Response{OK: true, Data: map[string]string{"state": proc.GetState().String()}}); err != nil {
+		return
+	}
 
 	encoder := json.NewEncoder(conn)
 
-	// send backlog
-	for _, line := range p.GetLogs() {
+	// Send buffered logs first.
+	for _, line := range proc.GetLogs() {
 		if err := encoder.Encode(logLineToEvent(line)); err != nil {
 			return
 		}
 	}
 
-	// subscribe to new lines
-	ch := make(chan process.LogLine, attachSubscriberBufSize)
-	unsub := p.Subscribe(func(line process.LogLine) {
+	// Subscribe to live log lines.
+	lineStream := make(chan process.LogLine, attachSubscriberBufSize)
+	unsubscribe := proc.Subscribe(func(line process.LogLine) {
 		select {
-		case ch <- line:
+		case lineStream <- line:
 		default:
+			// Drop on backpressure to avoid stalling process log writers.
 		}
 	})
-	defer unsub()
+	defer unsubscribe()
 
 	for {
 		select {
-		case line := <-ch:
+		case line := <-lineStream:
 			if err := encoder.Encode(logLineToEvent(line)); err != nil {
 				return
 			}

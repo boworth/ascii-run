@@ -1,5 +1,20 @@
 package daemon
 
+const (
+	CmdRun        = "run"
+	CmdStop       = "stop"
+	CmdRestart    = "restart"
+	CmdStatus     = "status"
+	CmdStatusOne  = "status_one"
+	CmdAttach     = "attach"
+	CmdKillGhost  = "kill_ghost"
+	CmdReload     = "reload"
+	CmdMetrics    = "metrics"
+	CmdTraceSet   = "trace_set"
+	CmdTraceList  = "trace_list"
+	CmdTraceClear = "trace_clear"
+)
+
 // Request is a command from the CLI to the daemon.
 type Request struct {
 	Cmd     string   `json:"cmd"`               // run, stop, restart, status, attach, kill_ghost

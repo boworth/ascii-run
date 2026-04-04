@@ -47,9 +47,10 @@ type Stats struct {
 type Worker struct {
 	cfg Config
 
-	ch      chan Input
-	stopCh  chan struct{}
-	wg      sync.WaitGroup
+	inputQueue chan Input
+	stopCh     chan struct{}
+	wg         sync.WaitGroup
+
 	sinkMu  sync.Mutex
 	errMu   sync.Mutex
 	lastErr string
@@ -59,6 +60,67 @@ type Worker struct {
 	dropped  atomic.Int64
 	flushed  atomic.Int64
 	errors   atomic.Int64
+}
+
+type pendingBatch struct {
+	events []CanonicalEvent
+	dedup  map[string]*DedupAggregate
+}
+
+func newPendingBatch() pendingBatch {
+	return pendingBatch{
+		events: make([]CanonicalEvent, 0, initialPendingEventsCap),
+		dedup:  make(map[string]*DedupAggregate, initialDedupMapCap),
+	}
+}
+
+func (p *pendingBatch) hasEvents() bool {
+	return len(p.events) > 0
+}
+
+func (p *pendingBatch) appendEvent(event CanonicalEvent) {
+	p.events = append(p.events, event)
+
+	aggregateKey := event.RunID + "|" + event.ProcessName + "|" + event.DedupKey
+	aggregate := p.dedup[aggregateKey]
+	if aggregate == nil {
+		p.dedup[aggregateKey] = &DedupAggregate{
+			RunID:            event.RunID,
+			ProcessName:      event.ProcessName,
+			DedupKey:         event.DedupKey,
+			Message:          event.Message,
+			SourceFile:       event.SourceFile,
+			SourceFunc:       event.SourceFunc,
+			Level:            event.Level,
+			Component:        event.Component,
+			Count:            1,
+			FirstSeen:        event.EventTime,
+			LastSeen:         event.EventTime,
+			SampleFieldsJSON: event.FieldsJSON,
+		}
+		return
+	}
+
+	aggregate.Count++
+	if event.EventTime.Before(aggregate.FirstSeen) {
+		aggregate.FirstSeen = event.EventTime
+	}
+	if event.EventTime.After(aggregate.LastSeen) {
+		aggregate.LastSeen = event.EventTime
+	}
+}
+
+func (p *pendingBatch) toBatch() Batch {
+	dedupUpserts := make([]DedupAggregate, 0, len(p.dedup))
+	for _, aggregate := range p.dedup {
+		dedupUpserts = append(dedupUpserts, *aggregate)
+	}
+	return Batch{Events: p.events, DedupUpserts: dedupUpserts}
+}
+
+func (p *pendingBatch) reset() {
+	p.events = p.events[:0]
+	clear(p.dedup)
 }
 
 func NewWorker(cfg Config) *Worker {
@@ -71,10 +133,11 @@ func NewWorker(cfg Config) *Worker {
 	if cfg.Sink == nil {
 		cfg.Sink = NoopSink{}
 	}
+
 	return &Worker{
-		cfg:    cfg,
-		ch:     make(chan Input, cfg.QueueSize),
-		stopCh: make(chan struct{}),
+		cfg:        cfg,
+		inputQueue: make(chan Input, cfg.QueueSize),
+		stopCh:     make(chan struct{}),
 	}
 }
 
@@ -93,27 +156,28 @@ func (w *Worker) Stop() {
 	w.wg.Wait()
 }
 
-func (w *Worker) Ingest(in Input) {
-	if in.Entry == nil {
+func (w *Worker) Ingest(input Input) {
+	if input.Entry == nil {
 		return
 	}
-	if in.ReceivedAt.IsZero() {
-		in.ReceivedAt = time.Now()
+	if input.ReceivedAt.IsZero() {
+		input.ReceivedAt = time.Now()
 	}
+
 	w.received.Add(1)
 	select {
-	case w.ch <- in:
+	case w.inputQueue <- input:
 	default:
 		w.dropped.Add(1)
 	}
 }
 
-func (w *Worker) SetSink(s Sink) {
-	if s == nil {
-		s = NoopSink{}
+func (w *Worker) SetSink(sink Sink) {
+	if sink == nil {
+		sink = NoopSink{}
 	}
 	w.sinkMu.Lock()
-	w.cfg.Sink = s
+	w.cfg.Sink = sink
 	w.sinkMu.Unlock()
 }
 
@@ -121,123 +185,99 @@ func (w *Worker) BeginRun(run RunMeta) error {
 	if run.StartedAt.IsZero() {
 		run.StartedAt = time.Now()
 	}
-	w.sinkMu.Lock()
-	defer w.sinkMu.Unlock()
-	if err := w.cfg.Sink.BeginRun(context.Background(), run); err != nil {
-		w.errors.Add(1)
-		w.setLastError(err)
-		return err
-	}
-	return nil
+	return w.withSink(func(sink Sink) error {
+		return sink.BeginRun(context.Background(), run)
+	})
 }
 
 func (w *Worker) EndRun(run RunMeta) error {
 	if run.EndedAt.IsZero() {
 		run.EndedAt = time.Now()
 	}
-	w.sinkMu.Lock()
-	defer w.sinkMu.Unlock()
-	if err := w.cfg.Sink.EndRun(context.Background(), run); err != nil {
-		w.errors.Add(1)
-		w.setLastError(err)
-		return err
-	}
-	return nil
+	return w.withSink(func(sink Sink) error {
+		return sink.EndRun(context.Background(), run)
+	})
 }
 
 func (w *Worker) Stats() Stats {
 	w.errMu.Lock()
 	lastErr := w.lastErr
 	w.errMu.Unlock()
+
 	return Stats{
 		Received:   w.received.Load(),
 		Dropped:    w.dropped.Load(),
 		Flushed:    w.flushed.Load(),
 		Errors:     w.errors.Load(),
-		QueueDepth: len(w.ch),
+		QueueDepth: len(w.inputQueue),
 		LastError:  lastErr,
 	}
 }
 
 func (w *Worker) loop() {
 	defer w.wg.Done()
+
 	ticker := time.NewTicker(w.cfg.BatchInterval)
 	defer ticker.Stop()
 
-	pendingEvents := make([]CanonicalEvent, 0, initialPendingEventsCap)
-	dedup := make(map[string]*DedupAggregate, initialDedupMapCap)
-
-	flush := func() {
-		if len(pendingEvents) == 0 {
-			return
-		}
-		upserts := make([]DedupAggregate, 0, len(dedup))
-		for _, agg := range dedup {
-			upserts = append(upserts, *agg)
-		}
-		w.sinkMu.Lock()
-		err := w.cfg.Sink.Flush(context.Background(), Batch{Events: pendingEvents, DedupUpserts: upserts})
-		w.sinkMu.Unlock()
-		if err != nil {
-			w.errors.Add(1)
-			w.setLastError(err)
-			return
-		}
-		w.flushed.Add(int64(len(pendingEvents)))
-		pendingEvents = pendingEvents[:0]
-		clear(dedup)
-	}
-
-	apply := func(in Input) {
-		ev := w.normalize(in)
-		pendingEvents = append(pendingEvents, ev)
-
-		dk := ev.RunID + "|" + ev.ProcessName + "|" + ev.DedupKey
-		agg := dedup[dk]
-		if agg == nil {
-			dedup[dk] = &DedupAggregate{
-				RunID:            ev.RunID,
-				ProcessName:      ev.ProcessName,
-				DedupKey:         ev.DedupKey,
-				Message:          ev.Message,
-				SourceFile:       ev.SourceFile,
-				SourceFunc:       ev.SourceFunc,
-				Level:            ev.Level,
-				Component:        ev.Component,
-				Count:            1,
-				FirstSeen:        ev.EventTime,
-				LastSeen:         ev.EventTime,
-				SampleFieldsJSON: ev.FieldsJSON,
-			}
-			return
-		}
-		agg.Count++
-		if ev.EventTime.Before(agg.FirstSeen) {
-			agg.FirstSeen = ev.EventTime
-		}
-		if ev.EventTime.After(agg.LastSeen) {
-			agg.LastSeen = ev.EventTime
-		}
-	}
+	pending := newPendingBatch()
 
 	for {
 		select {
 		case <-w.stopCh:
-			for {
-				select {
-				case in := <-w.ch:
-					apply(in)
-				default:
-					flush()
-					return
-				}
-			}
+			w.drainInputQueue(&pending)
+			w.flushPending(&pending)
+			return
 		case <-ticker.C:
-			flush()
-		case in := <-w.ch:
-			apply(in)
+			w.flushPending(&pending)
+		case input := <-w.inputQueue:
+			w.applyInput(&pending, input)
 		}
 	}
+}
+
+func (w *Worker) drainInputQueue(pending *pendingBatch) {
+	for {
+		select {
+		case input := <-w.inputQueue:
+			w.applyInput(pending, input)
+		default:
+			return
+		}
+	}
+}
+
+func (w *Worker) applyInput(pending *pendingBatch, input Input) {
+	event := w.normalize(input)
+	pending.appendEvent(event)
+}
+
+func (w *Worker) flushPending(pending *pendingBatch) {
+	if !pending.hasEvents() {
+		return
+	}
+
+	batch := pending.toBatch()
+	if err := w.withSink(func(sink Sink) error {
+		return sink.Flush(context.Background(), batch)
+	}); err != nil {
+		return
+	}
+
+	w.flushed.Add(int64(len(batch.Events)))
+	pending.reset()
+}
+
+func (w *Worker) withSink(op func(sink Sink) error) error {
+	w.sinkMu.Lock()
+	err := op(w.cfg.Sink)
+	w.sinkMu.Unlock()
+	if err != nil {
+		w.errors.Add(1)
+		w.setLastError(err)
+		return err
+	}
+	return nil
 }
 
 func (w *Worker) setLastError(err error) {
@@ -249,35 +289,36 @@ func (w *Worker) setLastError(err error) {
 	w.errMu.Unlock()
 }
 
-func (w *Worker) normalize(in Input) CanonicalEvent {
-	e := in.Entry
-	eventTime := in.ReceivedAt
-	if e.Time != nil {
-		eventTime = e.Time.AsTime()
+func (w *Worker) normalize(input Input) CanonicalEvent {
+	entry := input.Entry
+	eventTime := input.ReceivedAt
+	if entry.Time != nil {
+		eventTime = entry.Time.AsTime()
 	}
 
-	sourceFile := ""
-	sourceLine := 0
-	sourceFunc := ""
-	if e.Source != nil {
-		sourceFile = e.Source.File
-		sourceLine = int(e.Source.Line)
-		sourceFunc = e.Source.Func
+	lineSourceFile := ""
+	lineSourceLine := 0
+	lineSourceFunc := ""
+	if entry.Source != nil {
+		lineSourceFile = entry.Source.File
+		lineSourceLine = int(entry.Source.Line)
+		lineSourceFunc = entry.Source.Func
 	}
 
 	fields := map[string]string{}
-	for _, f := range e.Fields {
-		if f == nil {
+	for _, field := range entry.Fields {
+		if field == nil {
 			continue
 		}
-		fields[f.Key] = f.Value // duplicate keys: last write wins
-	}
-	fieldsJSON := constants.EmptyJSON
-	if b, err := json.Marshal(fields); err == nil {
-		fieldsJSON = string(b)
+		fields[field.Key] = field.Value // duplicate keys: last write wins
 	}
 
-	runID := in.RunID
+	fieldsJSON := constants.EmptyJSON
+	if payload, err := json.Marshal(fields); err == nil {
+		fieldsJSON = string(payload)
+	}
+
+	runID := input.RunID
 	if runID == "" {
 		runID = fallbackRunID
 	}
@@ -285,18 +326,18 @@ func (w *Worker) normalize(in Input) CanonicalEvent {
 	return CanonicalEvent{
 		EventID:     w.eventSeq.Add(1),
 		RunID:       runID,
-		ProcessName: in.ProcessName,
-		ProcessPID:  int64(in.ProcessPID),
+		ProcessName: input.ProcessName,
+		ProcessPID:  int64(input.ProcessPID),
 		EventTime:   eventTime,
-		IngestedAt:  in.ReceivedAt,
-		Level:       strings.ToLower(e.Level.String()),
-		EntryType:   strings.ToLower(e.Type.String()),
-		Component:   e.Component,
-		Message:     e.Message,
-		SourceFile:  sourceFile,
-		SourceLine:  sourceLine,
-		SourceFunc:  sourceFunc,
+		IngestedAt:  input.ReceivedAt,
+		Level:       strings.ToLower(entry.Level.String()),
+		EntryType:   strings.ToLower(entry.Type.String()),
+		Component:   entry.Component,
+		Message:     entry.Message,
+		SourceFile:  lineSourceFile,
+		SourceLine:  lineSourceLine,
+		SourceFunc:  lineSourceFunc,
 		FieldsJSON:  fieldsJSON,
-		DedupKey:    fmt.Sprintf("%s|%s", e.Message, sourceFile),
+		DedupKey:    fmt.Sprintf("%s|%s", entry.Message, lineSourceFile),
 	}
 }

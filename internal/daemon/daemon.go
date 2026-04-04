@@ -54,13 +54,15 @@ func EnsureDir() error {
 	return os.MkdirAll(filepath.Join(home, AsciiDir), constants.DirPerm)
 }
 
-// Daemon is the core process manager.
+// Daemon manages process lifecycle, daemon RPC transport, and structured log ingestion.
 type Daemon struct {
-	cfg        *config.Config
-	cfgPath    string
-	processes  map[string]*process.Process
-	pidIndex   map[int]*process.Process
-	runIDs     map[string]string
+	cfg     *config.Config
+	cfgPath string
+
+	processes map[string]*process.Process
+	pidIndex  map[int]*process.Process
+	runIDs    map[string]string
+
 	listener   net.Listener
 	grpcServer *asciigrpc.Server
 	ingestor   *store.Worker
@@ -76,7 +78,7 @@ type Daemon struct {
 }
 
 func New(cfgPath string, cfg *config.Config) *Daemon {
-	d := &Daemon{
+	daemon := &Daemon{
 		cfg:       cfg,
 		cfgPath:   cfgPath,
 		processes: make(map[string]*process.Process),
@@ -86,48 +88,67 @@ func New(cfgPath string, cfg *config.Config) *Daemon {
 		quit:      make(chan struct{}),
 	}
 
-	// initialize process objects for all configured processes
-	for name, pcfg := range cfg.Processes {
-		d.processes[name] = process.New(name, pcfg)
+	for processName, processCfg := range cfg.Processes {
+		daemon.processes[processName] = process.New(processName, processCfg)
 	}
 
-	return d
+	return daemon
 }
 
-// RouteLog receives a structured log entry from the gRPC server and routes it
-// to the correct process by explicit process name first, then PID fallback.
+// RouteLog routes structured logs from gRPC into the process log buffer and async store worker.
 func (d *Daemon) RouteLog(pid int, processName string, entry *pb.LogEntry) {
 	d.routeReceived.Add(1)
-	d.mu.Lock()
-	var target *process.Process
-	var runID string
-	if processName != "" {
-		target = d.processes[processName]
+
+	targetProcess, runID := d.resolveRouteTarget(pid, processName)
+	if targetProcess == nil {
+		d.routeUnknown.Add(1)
+		return
 	}
-	if target == nil && pid > 0 {
-		target = d.pidIndex[pid]
-		if target == nil {
-			for _, p := range d.processes {
-				if p.GetPID() == pid {
-					target = p
-					d.pidIndex[pid] = p
+
+	structuredLine := protoLogEntryToProcessLine(entry)
+	targetProcess.AppendStructured(structuredLine)
+	d.routeRouted.Add(1)
+
+	if d.ingestor != nil {
+		d.ingestor.Ingest(store.Input{
+			RunID:       runID,
+			ProcessName: targetProcess.Name,
+			ProcessPID:  targetProcess.GetPID(),
+			Entry:       entry,
+			ReceivedAt:  time.Now(),
+		})
+	}
+}
+
+func (d *Daemon) resolveRouteTarget(pid int, processName string) (*process.Process, string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	var targetProcess *process.Process
+	if processName != "" {
+		targetProcess = d.processes[processName]
+	}
+
+	if targetProcess == nil && pid > 0 {
+		targetProcess = d.pidIndex[pid]
+		if targetProcess == nil {
+			for _, proc := range d.processes {
+				if proc.GetPID() == pid {
+					targetProcess = proc
+					d.pidIndex[pid] = proc
 					break
 				}
 			}
 		}
 	}
-	if target != nil {
-		runID = d.runIDs[target.Name]
-	}
-	d.mu.Unlock()
 
-	if target == nil {
-		d.routeUnknown.Add(1)
-		return // unknown sender, drop
+	if targetProcess == nil {
+		return nil, ""
 	}
+	return targetProcess, d.runIDs[targetProcess.Name]
+}
 
-	// convert proto entry to LogLine
-	level := strings.ToLower(entry.Level.String())
+func protoLogEntryToProcessLine(entry *pb.LogEntry) process.LogLine {
 	entryType := process.EntryStandard
 	switch entry.Type {
 	case pb.EntryType_ASCII:
@@ -141,87 +162,62 @@ func (d *Daemon) RouteLog(pid int, processName string, entry *pb.LogEntry) {
 	}
 
 	fields := make(map[string]string, len(entry.Fields))
-	for _, f := range entry.Fields {
-		if f == nil {
+	for _, field := range entry.Fields {
+		if field == nil {
 			continue
 		}
-		fields[f.Key] = f.Value
+		fields[field.Key] = field.Value
 	}
 
-	ts := time.Now()
+	timestamp := time.Now()
 	if entry.Time != nil {
-		ts = entry.Time.AsTime()
-	}
-
-	var srcFile, srcFunc string
-	var srcLine int
-	if entry.Source != nil {
-		srcFile = entry.Source.File
-		srcLine = int(entry.Source.Line)
-		srcFunc = entry.Source.Func
+		timestamp = entry.Time.AsTime()
 	}
 
 	line := process.LogLine{
-		Time:       ts,
-		Text:       entry.Message,
-		Level:      level,
-		Component:  entry.Component,
-		Fields:     fields,
-		SourceFile: srcFile,
-		SourceLine: srcLine,
-		SourceFunc: srcFunc,
-		Type:       entryType,
+		Time:      timestamp,
+		Text:      entry.Message,
+		Level:     strings.ToLower(entry.Level.String()),
+		Component: entry.Component,
+		Fields:    fields,
+		Type:      entryType,
 	}
 
-	target.AppendStructured(line)
-	d.routeRouted.Add(1)
-
-	if d.ingestor != nil {
-		d.ingestor.Ingest(store.Input{
-			RunID:       runID,
-			ProcessName: target.Name,
-			ProcessPID:  target.GetPID(),
-			Entry:       entry,
-			ReceivedAt:  time.Now(),
-		})
+	if entry.Source != nil {
+		line.SourceFile = entry.Source.File
+		line.SourceLine = int(entry.Source.Line)
+		line.SourceFunc = entry.Source.Func
 	}
+
+	return line
 }
 
-// Run starts the daemon: writes PID file, listens on unix socket, handles signals.
+// Run starts the daemon: PID file, unix socket transport, background ingestor, and gRPC server.
 func (d *Daemon) Run() error {
 	if err := EnsureDir(); err != nil {
 		return fmt.Errorf("creating ascii dir: %w", err)
 	}
 
-	// write PID file
 	if err := os.WriteFile(PIDPath(), []byte(fmt.Sprintf("%d", os.Getpid())), constants.FilePerm); err != nil {
 		return fmt.Errorf("writing pid file: %w", err)
 	}
 	defer os.Remove(PIDPath())
 
-	// clean up stale socket
-	sockPath := SocketPath()
-	os.Remove(sockPath)
+	socketPath := SocketPath()
+	_ = os.Remove(socketPath) // remove stale socket from previous daemon crash
 
-	listener, err := net.Listen("unix", sockPath)
+	listener, err := net.Listen("unix", socketPath)
 	if err != nil {
 		return fmt.Errorf("listen: %w", err)
 	}
 	d.listener = listener
 	defer listener.Close()
-	defer os.Remove(sockPath)
+	defer os.Remove(socketPath)
 
-	if d.ingestor != nil {
-		dbSink, err := store.NewDuckDBSink(store.DuckDBConfig{Path: AgentStorePath()})
-		if err != nil {
-			return fmt.Errorf("init embedded duckdb store: %w", err)
-		}
-		d.dbSink = dbSink
-		d.ingestor.SetSink(dbSink)
-		d.ingestor.Start()
+	if err := d.startIngestion(); err != nil {
+		return err
 	}
 
-	// start gRPC log server
 	d.grpcServer = asciigrpc.New(d)
 	if err := d.grpcServer.Listen(); err != nil {
 		return fmt.Errorf("grpc server: %w", err)
@@ -232,17 +228,10 @@ func (d *Daemon) Run() error {
 		}
 	}()
 
-	// handle signals
-	sigs := make(chan os.Signal, 1)
-	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)
-	go func() {
-		<-sigs
-		d.Shutdown()
-	}()
+	d.installSignalHandler()
 
-	fmt.Fprintf(os.Stderr, "ascii daemon running (pid %d, socket %s)\n", os.Getpid(), sockPath)
+	fmt.Fprintf(os.Stderr, "ascii daemon running (pid %d, socket %s)\n", os.Getpid(), socketPath)
 
-	// accept connections
 	for {
 		conn, err := listener.Accept()
 		if err != nil {
@@ -253,8 +242,32 @@ func (d *Daemon) Run() error {
 				continue
 			}
 		}
-		go d.handleConn(conn)
+		go d.handleConnection(conn)
 	}
+}
+
+func (d *Daemon) startIngestion() error {
+	if d.ingestor == nil {
+		return nil
+	}
+
+	sink, err := store.NewDuckDBSink(store.DuckDBConfig{Path: AgentStorePath()})
+	if err != nil {
+		return fmt.Errorf("init embedded duckdb store: %w", err)
+	}
+	d.dbSink = sink
+	d.ingestor.SetSink(sink)
+	d.ingestor.Start()
+	return nil
+}
+
+func (d *Daemon) installSignalHandler() {
+	signalCh := make(chan os.Signal, 1)
+	signal.Notify(signalCh, syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		<-signalCh
+		d.Shutdown()
+	}()
 }
 
 func (d *Daemon) Shutdown() {
@@ -262,45 +275,12 @@ func (d *Daemon) Shutdown() {
 		fmt.Fprintf(os.Stderr, "ascii daemon shutting down\n")
 		close(d.quit)
 
-		// stop gRPC server
 		if d.grpcServer != nil {
 			d.grpcServer.Stop()
 		}
 
-		// stop all running processes
-		d.mu.Lock()
-		var wg sync.WaitGroup
-		for _, p := range d.processes {
-			if p.GetState() == process.StateRunning {
-				wg.Add(1)
-				go func(p *process.Process) {
-					defer wg.Done()
-					_ = p.Stop()
-				}(p)
-			}
-		}
-		runs := make(map[string]string, len(d.runIDs))
-		for name, runID := range d.runIDs {
-			runs[name] = runID
-		}
-		d.runIDs = make(map[string]string)
-		d.mu.Unlock()
-		wg.Wait()
-
-		// finalize runs while DB is still open
-		if d.ingestor != nil {
-			for name, runID := range runs {
-				if runID == "" {
-					continue
-				}
-				_ = d.ingestor.EndRun(store.RunMeta{
-					RunID:       runID,
-					ProcessName: name,
-					EndedAt:     time.Now(),
-					Status:      constants.RunStatusStopped,
-				})
-			}
-		}
+		runsToFinalize := d.stopRunningProcesses()
+		d.finalizeRuns(runsToFinalize)
 
 		if d.ingestor != nil {
 			d.ingestor.Stop()
@@ -309,15 +289,58 @@ func (d *Daemon) Shutdown() {
 			_ = d.dbSink.Close()
 			d.dbSink = nil
 		}
-
 		if d.listener != nil {
 			_ = d.listener.Close()
 		}
 	})
 }
 
+func (d *Daemon) stopRunningProcesses() map[string]string {
+	d.mu.Lock()
+
+	var waitGroup sync.WaitGroup
+	for _, proc := range d.processes {
+		if proc.GetState() == process.StateRunning {
+			waitGroup.Add(1)
+			go func(proc *process.Process) {
+				defer waitGroup.Done()
+				_ = proc.Stop()
+			}(proc)
+		}
+	}
+
+	runs := make(map[string]string, len(d.runIDs))
+	for processName, runID := range d.runIDs {
+		runs[processName] = runID
+	}
+	d.runIDs = make(map[string]string)
+	d.mu.Unlock()
+
+	waitGroup.Wait()
+	return runs
+}
+
+func (d *Daemon) finalizeRuns(runs map[string]string) {
+	if d.ingestor == nil {
+		return
+	}
+
+	endedAt := time.Now()
+	for processName, runID := range runs {
+		if runID == "" {
+			continue
+		}
+		_ = d.ingestor.EndRun(store.RunMeta{
+			RunID:       runID,
+			ProcessName: processName,
+			EndedAt:     endedAt,
+			Status:      constants.RunStatusStopped,
+		})
+	}
+}
+
 func logLineToEvent(line process.LogLine) LogEvent {
-	ev := LogEvent{
+	event := LogEvent{
 		Time:       line.Time.Format(constants.TimeFormatHMS),
 		Stream:     line.Stream,
 		Text:       line.Text,
@@ -329,19 +352,21 @@ func logLineToEvent(line process.LogLine) LogEvent {
 		SourceFunc: line.SourceFunc,
 		Structured: line.Structured,
 	}
+
 	switch line.Type {
 	case process.EntryASCII:
-		ev.EntryType = "ascii"
+		event.EntryType = "ascii"
 	case process.EntryDump:
-		ev.EntryType = "dump"
+		event.EntryType = "dump"
 	case process.EntryProfile:
-		ev.EntryType = "profile"
+		event.EntryType = "profile"
 	case process.EntryTrace:
-		ev.EntryType = "trace"
+		event.EntryType = "trace"
 	default:
-		ev.EntryType = "standard"
+		event.EntryType = "standard"
 	}
-	return ev
+
+	return event
 }
 
 func gitContextForPath(path string) (commit, branch string, dirty bool) {
@@ -349,24 +374,24 @@ func gitContextForPath(path string) (commit, branch string, dirty bool) {
 		return "", "", false
 	}
 
-	run := func(args ...string) (string, error) {
+	runGit := func(args ...string) (string, error) {
 		cmd := exec.Command("git", args...)
 		cmd.Dir = path
-		out, err := cmd.Output()
+		output, err := cmd.Output()
 		if err != nil {
 			return "", err
 		}
-		return strings.TrimSpace(string(out)), nil
+		return strings.TrimSpace(string(output)), nil
 	}
 
-	if v, err := run("rev-parse", "--short", "HEAD"); err == nil {
-		commit = v
+	if value, err := runGit("rev-parse", "--short", "HEAD"); err == nil {
+		commit = value
 	}
-	if v, err := run("branch", "--show-current"); err == nil {
-		branch = v
+	if value, err := runGit("branch", "--show-current"); err == nil {
+		branch = value
 	}
-	if v, err := run("status", "--porcelain"); err == nil {
-		dirty = strings.TrimSpace(v) != ""
+	if value, err := runGit("status", "--porcelain"); err == nil {
+		dirty = strings.TrimSpace(value) != ""
 	}
 
 	return commit, branch, dirty
@@ -378,15 +403,15 @@ func IsRunning() bool {
 	if err != nil {
 		return false
 	}
-	conn.Close()
+	_ = conn.Close()
 	return true
 }
 
-// SendRequest sends a request to the running daemon and returns the response.
 func newRunID(processName string) string {
 	return fmt.Sprintf("%s-%d", processName, time.Now().UnixNano())
 }
 
+// SendRequest sends a request to the running daemon and returns the response.
 func SendRequest(req Request) (*Response, error) {
 	conn, err := net.Dial("unix", SocketPath())
 	if err != nil {
@@ -394,9 +419,16 @@ func SendRequest(req Request) (*Response, error) {
 	}
 	defer conn.Close()
 
-	data, _ := json.Marshal(req)
-	conn.Write(data)
-	conn.Write([]byte("\n"))
+	data, err := json.Marshal(req)
+	if err != nil {
+		return nil, fmt.Errorf("encoding request: %w", err)
+	}
+	if _, err := conn.Write(data); err != nil {
+		return nil, fmt.Errorf("sending request: %w", err)
+	}
+	if _, err := conn.Write([]byte("\n")); err != nil {
+		return nil, fmt.Errorf("sending request terminator: %w", err)
+	}
 
 	var resp Response
 	decoder := json.NewDecoder(conn)
