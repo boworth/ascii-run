@@ -1,10 +1,7 @@
 package daemon
 
 import (
-	"encoding/json"
 	"fmt"
-	"io"
-	"net"
 	"strconv"
 	"time"
 
@@ -13,34 +10,6 @@ import (
 	"github.com/bo/ascii/internal/process"
 	"github.com/bo/ascii/internal/store"
 )
-
-func (d *Daemon) handleConn(conn net.Conn) {
-	decoder := json.NewDecoder(conn)
-	var req Request
-	if err := decoder.Decode(&req); err != nil {
-		if err != io.EOF {
-			writeResponse(conn, Response{OK: false, Error: "invalid request"})
-		}
-		conn.Close()
-		return
-	}
-
-	// attach is special — long-lived streaming connection
-	if req.Cmd == "attach" {
-		d.handleAttach(conn, req.Name)
-		return
-	}
-
-	defer conn.Close()
-	resp := d.handleRequest(req)
-	writeResponse(conn, resp)
-}
-
-func writeResponse(conn net.Conn, resp Response) {
-	data, _ := json.Marshal(resp)
-	conn.Write(data)
-	conn.Write([]byte("\n"))
-}
 
 func (d *Daemon) handleRequest(req Request) Response {
 	switch req.Cmd {
@@ -75,51 +44,6 @@ func (d *Daemon) handleRequest(req Request) Response {
 		return d.cmdTraceClear(req.Name, id)
 	default:
 		return Response{OK: false, Error: fmt.Sprintf("unknown command: %s", req.Cmd)}
-	}
-}
-
-func (d *Daemon) handleAttach(conn net.Conn, name string) {
-	defer conn.Close()
-
-	d.mu.Lock()
-	p, ok := d.processes[name]
-	d.mu.Unlock()
-	if !ok {
-		writeResponse(conn, Response{OK: false, Error: fmt.Sprintf("unknown process: %s", name)})
-		return
-	}
-
-	// send OK header so client knows we're streaming
-	writeResponse(conn, Response{OK: true, Data: map[string]string{"state": p.GetState().String()}})
-
-	encoder := json.NewEncoder(conn)
-
-	// send backlog
-	for _, line := range p.GetLogs() {
-		if err := encoder.Encode(logLineToEvent(line)); err != nil {
-			return
-		}
-	}
-
-	// subscribe to new lines
-	ch := make(chan process.LogLine, attachSubscriberBufSize)
-	unsub := p.Subscribe(func(line process.LogLine) {
-		select {
-		case ch <- line:
-		default:
-		}
-	})
-	defer unsub()
-
-	for {
-		select {
-		case line := <-ch:
-			if err := encoder.Encode(logLineToEvent(line)); err != nil {
-				return
-			}
-		case <-d.quit:
-			return
-		}
 	}
 }
 
