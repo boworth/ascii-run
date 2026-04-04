@@ -91,18 +91,22 @@ func (s *Server) handleToolCall(req rpcRequest) error {
 	var result any
 	var err error
 	switch p.Name {
-	case "ascii_status_overview":
-		result, err = s.callStatusOverview(p.Arguments)
-	case "ascii_recent_issues":
-		result, err = s.callRecentIssues(p.Arguments)
-	case "ascii_inspect_dedup_key":
-		result, err = s.callInspectDedupKey(p.Arguments)
-	case "ascii_keyword_search":
-		result, err = s.callKeywordSearch(p.Arguments)
-	case "ascii_source_hotspots":
-		result, err = s.callSourceHotspots(p.Arguments)
-	case "ascii_time_window_summary":
-		result, err = s.callTimeWindowSummary(p.Arguments)
+	case "ascii_logs":
+		result, err = s.callLogs(p.Arguments)
+	case "ascii_logs_inspect":
+		result, err = s.callLogsInspect(p.Arguments)
+	case "ascii_logs_around":
+		result, err = s.callLogsAround(p.Arguments)
+	case "ascii_diff_runs":
+		result, err = s.callDiffRuns(p.Arguments)
+	case "ascii_diff_windows":
+		result, err = s.callDiffWindows(p.Arguments)
+	case "ascii_profile":
+		result, err = s.callProfile(p.Arguments)
+	case "ascii_profile_diff":
+		result, err = s.callProfileDiff(p.Arguments)
+	case "ascii_status":
+		result, err = s.callStatus(p.Arguments)
 	default:
 		return s.writeError(req.ID, -32601, "unknown tool")
 	}
@@ -120,80 +124,145 @@ func (s *Server) handleToolCall(req rpcRequest) error {
 	})
 }
 
-func (s *Server) callStatusOverview(args map[string]any) (any, error) {
+func (s *Server) callLogs(args map[string]any) (any, error) {
+	process, err := requiredString(args, "process_name")
+	if err != nil {
+		return nil, err
+	}
+	runID, _ := optionalString(args, "run_id")
+	sourceFunc, _ := optionalString(args, "source_func")
+	search, _ := optionalString(args, "search")
+	limit, _ := optionalInt(args, "limit")
+	levels, _ := optionalCSV(args, "levels")
+	components, _ := optionalCSV(args, "components")
+	since := time.Time{}
+	if d, ok := optionalDuration(args, "last"); ok {
+		since = time.Now().Add(-d)
+	}
+	return s.service.LogsAggregated(query.LogsAggregatedRequest{
+		ProcessName: process,
+		RunID:       runID,
+		Levels:      levels,
+		Components:  components,
+		SourceFunc:  sourceFunc,
+		Search:      search,
+		Since:       since,
+		Limit:       limit,
+	})
+}
+
+func (s *Server) callLogsInspect(args map[string]any) (any, error) {
+	process, err := requiredString(args, "process_name")
+	if err != nil {
+		return nil, err
+	}
+	dedupKey, err := requiredString(args, "dedup_key")
+	if err != nil {
+		return nil, err
+	}
+	runID, _ := optionalString(args, "run_id")
+	limit, _ := optionalInt(args, "limit")
+	return s.service.LogsInspect(query.LogsInspectRequest{ProcessName: process, RunID: runID, DedupKey: dedupKey, Limit: limit})
+}
+
+func (s *Server) callLogsAround(args map[string]any) (any, error) {
+	process, err := requiredString(args, "process_name")
+	if err != nil {
+		return nil, err
+	}
+	dedupKey, err := requiredString(args, "dedup_key")
+	if err != nil {
+		return nil, err
+	}
+	runID, _ := optionalString(args, "run_id")
+	window, _ := optionalInt(args, "window_seconds")
+	return s.service.LogsAround(query.LogsAroundRequest{ProcessName: process, RunID: runID, DedupKey: dedupKey, WindowSeconds: window})
+}
+
+func (s *Server) callDiffRuns(args map[string]any) (any, error) {
+	process, err := requiredString(args, "process_name")
+	if err != nil {
+		return nil, err
+	}
+	component, err := requiredString(args, "component")
+	if err != nil {
+		return nil, err
+	}
+	currentRunID, _ := optionalString(args, "current_run_id")
+	baselineRunID, _ := optionalString(args, "baseline_run_id")
+	return s.service.DiffRuns(query.DiffRunsRequest{
+		ProcessName:   process,
+		Component:     component,
+		CurrentRunID:  currentRunID,
+		BaselineRunID: baselineRunID,
+	})
+}
+
+func (s *Server) callDiffWindows(args map[string]any) (any, error) {
+	process, err := requiredString(args, "process_name")
+	if err != nil {
+		return nil, err
+	}
+	component, err := requiredString(args, "component")
+	if err != nil {
+		return nil, err
+	}
+	runID, _ := optionalString(args, "run_id")
+	window := time.Hour
+	if d, ok := optionalDuration(args, "window"); ok {
+		window = d
+	}
+	return s.service.DiffWindows(query.DiffWindowsRequest{ProcessName: process, RunID: runID, Component: component, Window: window})
+}
+
+func (s *Server) callProfile(args map[string]any) (any, error) {
+	process, err := requiredString(args, "process_name")
+	if err != nil {
+		return nil, err
+	}
+	runID, _ := optionalString(args, "run_id")
+	sourceFunc, _ := optionalString(args, "source_func")
+	sortBy, _ := optionalString(args, "sort")
+	limit, _ := optionalInt(args, "limit")
+	since := time.Time{}
+	if d, ok := optionalDuration(args, "last"); ok {
+		since = time.Now().Add(-d)
+	}
+	return s.service.ProfileStats(query.ProfileStatsRequest{
+		ProcessName: process,
+		RunID:       runID,
+		SourceFunc:  sourceFunc,
+		SortBy:      sortBy,
+		Since:       since,
+		Limit:       limit,
+	})
+}
+
+func (s *Server) callProfileDiff(args map[string]any) (any, error) {
+	process, err := requiredString(args, "process_name")
+	if err != nil {
+		return nil, err
+	}
+	currentRunID, _ := optionalString(args, "current_run_id")
+	baselineRunID, _ := optionalString(args, "baseline_run_id")
+	sourceFunc, _ := optionalString(args, "source_func")
+	limit, _ := optionalInt(args, "limit")
+	return s.service.ProfileDiff(query.ProfileDiffRequest{
+		ProcessName:   process,
+		CurrentRunID:  currentRunID,
+		BaselineRunID: baselineRunID,
+		SourceFunc:    sourceFunc,
+		Limit:         limit,
+	})
+}
+
+func (s *Server) callStatus(args map[string]any) (any, error) {
 	process, err := requiredString(args, "process_name")
 	if err != nil {
 		return nil, err
 	}
 	runID, _ := optionalString(args, "run_id")
 	return s.service.StatusOverview(query.StatusOverviewRequest{ProcessName: process, RunID: runID})
-}
-
-func (s *Server) callRecentIssues(args map[string]any) (any, error) {
-	process, err := requiredString(args, "process_name")
-	if err != nil {
-		return nil, err
-	}
-	runID, _ := optionalString(args, "run_id")
-	level, _ := optionalString(args, "level_min")
-	limit, _ := optionalInt(args, "limit")
-	return s.service.RecentIssues(query.RecentIssuesRequest{ProcessName: process, RunID: runID, LevelMin: level, Limit: limit})
-}
-
-func (s *Server) callInspectDedupKey(args map[string]any) (any, error) {
-	process, err := requiredString(args, "process_name")
-	if err != nil {
-		return nil, err
-	}
-	dk, err := requiredString(args, "dedup_key")
-	if err != nil {
-		return nil, err
-	}
-	runID, _ := optionalString(args, "run_id")
-	limit, _ := optionalInt(args, "limit_events")
-	return s.service.InspectDedupKey(query.InspectDedupKeyRequest{ProcessName: process, RunID: runID, DedupKey: dk, LimitEvents: limit})
-}
-
-func (s *Server) callKeywordSearch(args map[string]any) (any, error) {
-	process, err := requiredString(args, "process_name")
-	if err != nil {
-		return nil, err
-	}
-	q, err := requiredString(args, "query")
-	if err != nil {
-		return nil, err
-	}
-	runID, _ := optionalString(args, "run_id")
-	limit, _ := optionalInt(args, "limit")
-	return s.service.KeywordSearch(query.KeywordSearchRequest{ProcessName: process, RunID: runID, Query: q, Limit: limit})
-}
-
-func (s *Server) callSourceHotspots(args map[string]any) (any, error) {
-	process, err := requiredString(args, "process_name")
-	if err != nil {
-		return nil, err
-	}
-	runID, _ := optionalString(args, "run_id")
-	level, _ := optionalString(args, "level_min")
-	limit, _ := optionalInt(args, "limit")
-	return s.service.SourceHotspots(query.SourceHotspotsRequest{ProcessName: process, RunID: runID, LevelMin: level, Limit: limit})
-}
-
-func (s *Server) callTimeWindowSummary(args map[string]any) (any, error) {
-	process, err := requiredString(args, "process_name")
-	if err != nil {
-		return nil, err
-	}
-	runID, _ := optionalString(args, "run_id")
-	since := time.Now().Add(-5 * time.Minute)
-	if v, ok := args["since"]; ok {
-		if s, ok := v.(string); ok && s != "" {
-			if parsed, err := time.Parse(time.RFC3339, s); err == nil {
-				since = parsed
-			}
-		}
-	}
-	return s.service.TimeWindowSummary(query.TimeWindowSummaryRequest{ProcessName: process, RunID: runID, Since: since})
 }
 
 type rpcRequest struct {
@@ -308,85 +377,149 @@ func optionalInt(args map[string]any, key string) (int, bool) {
 	}
 }
 
+func optionalDuration(args map[string]any, key string) (time.Duration, bool) {
+	v, ok := optionalString(args, key)
+	if !ok || strings.TrimSpace(v) == "" {
+		return 0, false
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		return 0, false
+	}
+	return d, true
+}
+
+func optionalCSV(args map[string]any, key string) ([]string, bool) {
+	v, ok := optionalString(args, key)
+	if !ok || strings.TrimSpace(v) == "" {
+		return nil, false
+	}
+	parts := strings.Split(v, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return out, true
+}
+
 func toolDefs() []map[string]any {
 	return []map[string]any{
 		{
-			"name":        "ascii_status_overview",
-			"description": "Get process run status summary, counts, and top components.",
+			"name":        "ascii_logs",
+			"description": "Query aggregated logs with optional filters.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"process_name": map[string]any{"type": "string"},
 					"run_id":       map[string]any{"type": "string"},
-				},
-				"required": []string{"process_name"},
-			},
-		},
-		{
-			"name":        "ascii_recent_issues",
-			"description": "Get recent warning/error issue groups from deduplicated store.",
-			"inputSchema": map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"process_name": map[string]any{"type": "string"},
-					"run_id":       map[string]any{"type": "string"},
-					"level_min":    map[string]any{"type": "string"},
+					"levels":       map[string]any{"type": "string", "description": "comma-separated levels"},
+					"components":   map[string]any{"type": "string", "description": "comma-separated components"},
+					"source_func":  map[string]any{"type": "string"},
+					"search":       map[string]any{"type": "string"},
+					"last":         map[string]any{"type": "string", "description": "Go duration"},
 					"limit":        map[string]any{"type": "integer"},
 				},
 				"required": []string{"process_name"},
 			},
 		},
 		{
-			"name":        "ascii_inspect_dedup_key",
-			"description": "Inspect one deduplicated issue key and fetch recent matching events.",
+			"name":        "ascii_logs_inspect",
+			"description": "Inspect one dedup key and fetch recent matching events.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"process_name": map[string]any{"type": "string"},
 					"run_id":       map[string]any{"type": "string"},
 					"dedup_key":    map[string]any{"type": "string"},
-					"limit_events": map[string]any{"type": "integer"},
+					"limit":        map[string]any{"type": "integer"},
 				},
 				"required": []string{"process_name", "dedup_key"},
 			},
 		},
 		{
-			"name":        "ascii_keyword_search",
-			"description": "Search canonical events by keyword across message/component/source/fields.",
+			"name":        "ascii_logs_around",
+			"description": "Fetch events around the latest matching dedup event.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"process_name": map[string]any{"type": "string"},
-					"run_id":       map[string]any{"type": "string"},
-					"query":        map[string]any{"type": "string"},
-					"limit":        map[string]any{"type": "integer"},
+					"process_name":   map[string]any{"type": "string"},
+					"run_id":         map[string]any{"type": "string"},
+					"dedup_key":      map[string]any{"type": "string"},
+					"window_seconds": map[string]any{"type": "integer"},
 				},
-				"required": []string{"process_name", "query"},
+				"required": []string{"process_name", "dedup_key"},
 			},
 		},
 		{
-			"name":        "ascii_source_hotspots",
-			"description": "Find top source file/function hotspots by event count.",
+			"name":        "ascii_diff_runs",
+			"description": "Diff one component across runs.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"process_name":    map[string]any{"type": "string"},
+					"component":       map[string]any{"type": "string"},
+					"current_run_id":  map[string]any{"type": "string"},
+					"baseline_run_id": map[string]any{"type": "string"},
+				},
+				"required": []string{"process_name", "component"},
+			},
+		},
+		{
+			"name":        "ascii_diff_windows",
+			"description": "Diff one component across adjacent windows in a run.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"process_name": map[string]any{"type": "string"},
 					"run_id":       map[string]any{"type": "string"},
-					"level_min":    map[string]any{"type": "string"},
+					"component":    map[string]any{"type": "string"},
+					"window":       map[string]any{"type": "string", "description": "Go duration"},
+				},
+				"required": []string{"process_name", "component"},
+			},
+		},
+		{
+			"name":        "ascii_profile",
+			"description": "Query profile aggregates.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"process_name": map[string]any{"type": "string"},
+					"run_id":       map[string]any{"type": "string"},
+					"source_func":  map[string]any{"type": "string"},
+					"sort":         map[string]any{"type": "string"},
+					"last":         map[string]any{"type": "string"},
 					"limit":        map[string]any{"type": "integer"},
 				},
 				"required": []string{"process_name"},
 			},
 		},
 		{
-			"name":        "ascii_time_window_summary",
-			"description": "Summarize event levels and top keys since an RFC3339 timestamp.",
+			"name":        "ascii_profile_diff",
+			"description": "Diff profile aggregates across runs.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"process_name":    map[string]any{"type": "string"},
+					"current_run_id":  map[string]any{"type": "string"},
+					"baseline_run_id": map[string]any{"type": "string"},
+					"source_func":     map[string]any{"type": "string"},
+					"limit":           map[string]any{"type": "integer"},
+				},
+				"required": []string{"process_name"},
+			},
+		},
+		{
+			"name":        "ascii_status",
+			"description": "Get status overview for a process run.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"process_name": map[string]any{"type": "string"},
 					"run_id":       map[string]any{"type": "string"},
-					"since":        map[string]any{"type": "string"},
 				},
 				"required": []string{"process_name"},
 			},
