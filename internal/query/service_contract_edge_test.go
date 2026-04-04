@@ -1,13 +1,17 @@
 package query
 
 import (
+	"context"
+	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/bo/ascii/internal/store"
 )
 
-func TestQueryContract_DefaultRunResolutionAndErrors(t *testing.T) {
-	dbPath := t.TempDir() + "/agent_store.duckdb"
-	_ = seedQueryTestData(t, dbPath)
+func TestQueryContract_DefaultRunResolutionAndMissingProcess(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "agent_store.duckdb")
+	seed := seedQueryV1Data(t, dbPath)
 
 	svc, err := NewDuckDBService(dbPath)
 	if err != nil {
@@ -15,24 +19,41 @@ func TestQueryContract_DefaultRunResolutionAndErrors(t *testing.T) {
 	}
 	defer svc.Close()
 
-	// run_id omitted -> resolve latest run for process
-	overview, err := svc.StatusOverview(StatusOverviewRequest{ProcessName: "svc"})
+	agg, err := svc.LogsAggregated(LogsAggregatedRequest{ProcessName: "svc"})
 	if err != nil {
-		t.Fatalf("status overview without run_id: %v", err)
+		t.Fatalf("logs aggregated default run: %v", err)
 	}
-	if overview.RunID == "" {
-		t.Fatalf("expected resolved run id")
+	if agg.RunID != seed.NewRunID {
+		t.Fatalf("expected latest run id %q, got %q", seed.NewRunID, agg.RunID)
 	}
 
-	// unknown process should fail resolution
 	if _, err := svc.StatusOverview(StatusOverviewRequest{ProcessName: "missing"}); err == nil {
-		t.Fatalf("expected error for missing process run")
+		t.Fatalf("expected missing process error")
 	}
 }
 
-func TestQueryContract_DefaultFiltersAndLimits(t *testing.T) {
-	dbPath := t.TempDir() + "/agent_store.duckdb"
-	runID := seedQueryTestData(t, dbPath)
+func TestQueryContract_InspectCapAndMissingKeys(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "agent_store.duckdb")
+	sink, err := store.NewDuckDBSink(store.DuckDBConfig{Path: dbPath})
+	if err != nil {
+		t.Fatalf("new sink: %v", err)
+	}
+	defer sink.Close()
+
+	runID := "run-cap"
+	now := time.Now()
+	if err := sink.BeginRun(context.Background(), store.RunMeta{RunID: runID, ProcessName: "svc", StartedAt: now, Status: "running"}); err != nil {
+		t.Fatalf("begin run: %v", err)
+	}
+
+	var events []store.CanonicalEvent
+	for i := 0; i < 25; i++ {
+		ts := now.Add(time.Duration(i) * time.Millisecond)
+		events = append(events, mkEvent(int64(i+1), runID, "svc", ts, "error", "standard", "db", "cap issue", "db.go", 10, "Cap", `{"i":"1"}`))
+	}
+	if err := sink.Flush(context.Background(), store.Batch{Events: events, DedupUpserts: buildDedup(events)}); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
 
 	svc, err := NewDuckDBService(dbPath)
 	if err != nil {
@@ -40,32 +61,75 @@ func TestQueryContract_DefaultFiltersAndLimits(t *testing.T) {
 	}
 	defer svc.Close()
 
-	// RecentIssues defaults to level_min=warn when empty.
-	issues, err := svc.RecentIssues(RecentIssuesRequest{ProcessName: "svc", RunID: runID})
+	ins, err := svc.LogsInspect(LogsInspectRequest{ProcessName: "svc", RunID: runID, DedupKey: "cap issue|db.go", Limit: 999})
 	if err != nil {
-		t.Fatalf("recent issues defaults: %v", err)
+		t.Fatalf("inspect: %v", err)
 	}
-	for _, it := range issues.Issues {
-		if it.Level == "info" || it.Level == "debug" {
-			t.Fatalf("expected warn/error only with default level filter, got level=%s", it.Level)
-		}
+	if len(ins.Events) != 20 {
+		t.Fatalf("expected hard cap 20 events, got %d", len(ins.Events))
 	}
 
-	// KeywordSearch limit must constrain result size.
-	search, err := svc.KeywordSearch(KeywordSearchRequest{ProcessName: "svc", RunID: runID, Query: "db", Limit: 1})
-	if err != nil {
-		t.Fatalf("keyword search limit: %v", err)
+	if _, err := svc.LogsInspect(LogsInspectRequest{ProcessName: "svc", RunID: runID, DedupKey: "missing|db.go"}); err == nil {
+		t.Fatalf("expected missing dedup key error")
 	}
-	if len(search.Events) != 1 {
-		t.Fatalf("expected limited result size 1, got %d", len(search.Events))
+	if _, err := svc.LogsAround(LogsAroundRequest{ProcessName: "svc", RunID: runID, DedupKey: "missing|db.go"}); err == nil {
+		t.Fatalf("expected missing around key error")
+	}
+}
+
+func TestQueryContract_DiffEdgeCases(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "agent_store.duckdb")
+	sink, err := store.NewDuckDBSink(store.DuckDBConfig{Path: dbPath})
+	if err != nil {
+		t.Fatalf("new sink: %v", err)
+	}
+	defer sink.Close()
+
+	now := time.Now()
+
+	if err := sink.BeginRun(context.Background(), store.RunMeta{RunID: "run-a", ProcessName: "svc", StartedAt: now.Add(-2 * time.Minute), Status: "stopped"}); err != nil {
+		t.Fatalf("begin run-a: %v", err)
+	}
+	eventsA := []store.CanonicalEvent{
+		mkEvent(1, "run-a", "svc", now.Add(-110*time.Second), "error", "standard", "db", "only a", "db.go", 1, "A", `{"a":"1"}`),
+	}
+	if err := sink.Flush(context.Background(), store.Batch{Events: eventsA, DedupUpserts: buildDedup(eventsA)}); err != nil {
+		t.Fatalf("flush run-a: %v", err)
 	}
 
-	// TimeWindowSummary defaults since when zero.
-	tw, err := svc.TimeWindowSummary(TimeWindowSummaryRequest{ProcessName: "svc", RunID: runID, Since: time.Time{}})
-	if err != nil {
-		t.Fatalf("time window default since: %v", err)
+	if err := sink.BeginRun(context.Background(), store.RunMeta{RunID: "run-b", ProcessName: "svc", StartedAt: now.Add(-1 * time.Minute), Status: "running"}); err != nil {
+		t.Fatalf("begin run-b: %v", err)
 	}
-	if tw.Since.IsZero() {
-		t.Fatalf("expected non-zero default since")
+	eventsB := []store.CanonicalEvent{
+		mkEvent(2, "run-b", "svc", now.Add(-50*time.Second), "error", "standard", "db", "only b", "db.go", 2, "B", `{"b":"1"}`),
+	}
+	if err := sink.Flush(context.Background(), store.Batch{Events: eventsB, DedupUpserts: buildDedup(eventsB)}); err != nil {
+		t.Fatalf("flush run-b: %v", err)
+	}
+
+	svc, err := NewDuckDBService(dbPath)
+	if err != nil {
+		t.Fatalf("new service: %v", err)
+	}
+	defer svc.Close()
+
+	noOverlap, err := svc.DiffRuns(DiffRunsRequest{ProcessName: "svc", Component: "db", CurrentRunID: "run-b", BaselineRunID: "run-a"})
+	if err != nil {
+		t.Fatalf("diff runs no overlap: %v", err)
+	}
+	if len(noOverlap.NewGroups) == 0 || len(noOverlap.Resolved) == 0 {
+		t.Fatalf("expected new and resolved groups for no-overlap diff")
+	}
+
+	identical, err := svc.DiffRuns(DiffRunsRequest{ProcessName: "svc", Component: "db", CurrentRunID: "run-b", BaselineRunID: "run-b"})
+	if err != nil {
+		t.Fatalf("diff runs identical: %v", err)
+	}
+	if len(identical.NewGroups) != 0 || len(identical.Resolved) != 0 || len(identical.Changed) != 0 {
+		t.Fatalf("expected identical diff to have no changes, got %+v", identical)
+	}
+
+	if _, err := svc.DiffRuns(DiffRunsRequest{ProcessName: "svc", CurrentRunID: "run-b", BaselineRunID: "run-a"}); err == nil {
+		t.Fatalf("expected component-required error")
 	}
 }

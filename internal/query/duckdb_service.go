@@ -127,7 +127,7 @@ func (s *DuckDBService) LogsAggregated(req LogsAggregatedRequest) (LogsAggregate
 	}
 	if req.Search != "" {
 		needle := likeNeedle(req.Search)
-		conds = append(conds, `(LOWER(message) LIKE ? ESCAPE '\\' OR LOWER(component) LIKE ? ESCAPE '\\' OR LOWER(source_file) LIKE ? ESCAPE '\\' OR LOWER(source_func) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(fields_json, '{}')) LIKE ? ESCAPE '\\')`)
+		conds = append(conds, `(LOWER(message) LIKE ? ESCAPE '\' OR LOWER(component) LIKE ? ESCAPE '\' OR LOWER(source_file) LIKE ? ESCAPE '\' OR LOWER(source_func) LIKE ? ESCAPE '\' OR LOWER(COALESCE(fields_json, '{}')) LIKE ? ESCAPE '\')`)
 		args = append(args, needle, needle, needle, needle, needle)
 	}
 
@@ -872,9 +872,9 @@ func severity(level string) int {
 
 func likeNeedle(q string) string {
 	escaped := strings.ToLower(q)
-	escaped = strings.ReplaceAll(escaped, `\\`, `\\\\`)
-	escaped = strings.ReplaceAll(escaped, `%`, `\\%`)
-	escaped = strings.ReplaceAll(escaped, `_`, `\\_`)
+	escaped = strings.ReplaceAll(escaped, `\`, `\\`)
+	escaped = strings.ReplaceAll(escaped, `%`, `\%`)
+	escaped = strings.ReplaceAll(escaped, `_`, `\_`)
 	return "%" + escaped + "%"
 }
 
