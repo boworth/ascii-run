@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strconv"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/bo/ascii/internal/config"
+	"github.com/bo/ascii/internal/constants"
 	asciigrpc "github.com/bo/ascii/internal/grpc"
 	"github.com/bo/ascii/internal/process"
 	"github.com/bo/ascii/internal/store"
@@ -26,6 +28,8 @@ const (
 	AsciiDir    = ".ascii"
 	SocketName  = "ascii.sock"
 	PIDFileName = "ascii.pid"
+
+	attachSubscriberBufSize = 256
 )
 
 // SocketPath returns the path to the daemon's unix socket.
@@ -49,7 +53,7 @@ func AgentStorePath() string {
 // EnsureDir creates ~/.ascii if it doesn't exist.
 func EnsureDir() error {
 	home, _ := os.UserHomeDir()
-	return os.MkdirAll(filepath.Join(home, AsciiDir), 0755)
+	return os.MkdirAll(filepath.Join(home, AsciiDir), constants.DirPerm)
 }
 
 // Request is a command from the CLI to the daemon.
@@ -236,7 +240,7 @@ func (d *Daemon) Run() error {
 	}
 
 	// write PID file
-	if err := os.WriteFile(PIDPath(), []byte(fmt.Sprintf("%d", os.Getpid())), 0644); err != nil {
+	if err := os.WriteFile(PIDPath(), []byte(fmt.Sprintf("%d", os.Getpid())), constants.FilePerm); err != nil {
 		return fmt.Errorf("writing pid file: %w", err)
 	}
 	defer os.Remove(PIDPath())
@@ -336,7 +340,7 @@ func (d *Daemon) Shutdown() {
 					RunID:       runID,
 					ProcessName: name,
 					EndedAt:     time.Now(),
-					Status:      "stopped",
+					Status:      constants.RunStatusStopped,
 				})
 			}
 		}
@@ -409,7 +413,7 @@ func (d *Daemon) handleRequest(req Request) Response {
 	case "trace_list":
 		return d.cmdTraceList(req.Name)
 	case "trace_clear":
-		id := "all"
+		id := constants.TraceClearAll
 		if len(req.Args) > 0 {
 			id = req.Args[0]
 		}
@@ -443,7 +447,7 @@ func (d *Daemon) handleAttach(conn net.Conn, name string) {
 	}
 
 	// subscribe to new lines
-	ch := make(chan process.LogLine, 256)
+	ch := make(chan process.LogLine, attachSubscriberBufSize)
 	unsub := p.Subscribe(func(line process.LogLine) {
 		select {
 		case ch <- line:
@@ -515,6 +519,8 @@ func (d *Daemon) cmdRun(name string, profile string, extraArgs []string, debug b
 		return Response{OK: false, Error: startErr.Error()}
 	}
 
+	gitCommit, gitBranch, gitDirty := gitContextForPath(p.Config.Path)
+
 	pid := p.GetPID()
 	runID := newRunID(name)
 	d.mu.Lock()
@@ -527,7 +533,10 @@ func (d *Daemon) cmdRun(name string, profile string, extraArgs []string, debug b
 			RunID:       runID,
 			ProcessName: name,
 			StartedAt:   time.Now(),
-			Status:      "running",
+			Status:      constants.RunStatusRunning,
+			GitCommit:   gitCommit,
+			GitBranch:   gitBranch,
+			GitDirty:    gitDirty,
 		}); err != nil {
 			_ = p.Stop()
 			d.mu.Lock()
@@ -566,7 +575,7 @@ func (d *Daemon) cmdStop(name string) Response {
 			RunID:       runID,
 			ProcessName: name,
 			EndedAt:     time.Now(),
-			Status:      "stopped",
+			Status:      constants.RunStatusStopped,
 		}); err != nil {
 			return Response{OK: false, Error: fmt.Sprintf("process stopped but failed to finalize run store: %v", err)}
 		}
@@ -599,9 +608,11 @@ func (d *Daemon) cmdRestart(name string) Response {
 			RunID:       oldRunID,
 			ProcessName: name,
 			EndedAt:     time.Now(),
-			Status:      "stopped",
+			Status:      constants.RunStatusStopped,
 		})
 	}
+
+	gitCommit, gitBranch, gitDirty := gitContextForPath(p.Config.Path)
 
 	newPID := p.GetPID()
 	runID := newRunID(name)
@@ -618,7 +629,10 @@ func (d *Daemon) cmdRestart(name string) Response {
 			RunID:       runID,
 			ProcessName: name,
 			StartedAt:   time.Now(),
-			Status:      "running",
+			Status:      constants.RunStatusRunning,
+			GitCommit:   gitCommit,
+			GitBranch:   gitBranch,
+			GitDirty:    gitDirty,
 		}); err != nil {
 			_ = p.Stop()
 			curPID := p.GetPID()
@@ -653,7 +667,7 @@ func (d *Daemon) cmdStatus() Response {
 			Restarts: snap.Restarts,
 		}
 		if !snap.StartedAt.IsZero() {
-			info.StartedAt = snap.StartedAt.Format("15:04:05")
+			info.StartedAt = snap.StartedAt.Format(constants.TimeFormatHMS)
 		}
 		infos = append(infos, info)
 	}
@@ -679,7 +693,7 @@ func (d *Daemon) cmdStatusOne(name string) Response {
 		Restarts: snap.Restarts,
 	}
 	if !snap.StartedAt.IsZero() {
-		info.StartedAt = snap.StartedAt.Format("15:04:05")
+		info.StartedAt = snap.StartedAt.Format(constants.TimeFormatHMS)
 	}
 
 	return Response{OK: true, Data: info}
@@ -817,7 +831,7 @@ func (d *Daemon) cmdTraceClear(name, idStr string) Response {
 	}
 
 	id := -1 // clear all
-	if idStr != "all" {
+	if idStr != constants.TraceClearAll {
 		var err error
 		id, err = strconv.Atoi(idStr)
 		if err != nil {
@@ -833,7 +847,7 @@ func (d *Daemon) cmdTraceClear(name, idStr string) Response {
 
 func logLineToEvent(line process.LogLine) LogEvent {
 	ev := LogEvent{
-		Time:       line.Time.Format("15:04:05"),
+		Time:       line.Time.Format(constants.TimeFormatHMS),
 		Stream:     line.Stream,
 		Text:       line.Text,
 		Level:      line.Level,
@@ -857,6 +871,34 @@ func logLineToEvent(line process.LogLine) LogEvent {
 		ev.EntryType = "standard"
 	}
 	return ev
+}
+
+func gitContextForPath(path string) (commit, branch string, dirty bool) {
+	if strings.TrimSpace(path) == "" {
+		return "", "", false
+	}
+
+	run := func(args ...string) (string, error) {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = path
+		out, err := cmd.Output()
+		if err != nil {
+			return "", err
+		}
+		return strings.TrimSpace(string(out)), nil
+	}
+
+	if v, err := run("rev-parse", "--short", "HEAD"); err == nil {
+		commit = v
+	}
+	if v, err := run("branch", "--show-current"); err == nil {
+		branch = v
+	}
+	if v, err := run("status", "--porcelain"); err == nil {
+		dirty = strings.TrimSpace(v) != ""
+	}
+
+	return commit, branch, dirty
 }
 
 // IsRunning checks if a daemon is already running by trying to connect to the socket.
