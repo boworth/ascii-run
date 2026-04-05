@@ -49,6 +49,10 @@ type Process struct {
 	// Debug session (Delve).
 	debugMode   bool
 	delveClient *delve.Client
+
+	// traceIngestFn is called for each trace event so the daemon can persist it
+	// to the ingestion pipeline. Set by the daemon after starting debug mode.
+	traceIngestFn func(LogLine)
 }
 
 func New(name string, cfg *config.ProcessConfig) *Process {
@@ -101,6 +105,13 @@ func (p *Process) SetRunCmd(cmd string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.runCmd = cmd
+}
+
+// SetTraceIngestFn registers a callback that the daemon uses to persist trace events.
+func (p *Process) SetTraceIngestFn(fn func(LogLine)) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.traceIngestFn = fn
 }
 
 // Build runs the configured build command synchronously.
@@ -241,6 +252,7 @@ func (p *Process) stopDebugSession(dc *delve.Client, done chan struct{}) error {
 	p.mu.Lock()
 	p.delveClient = nil
 	p.debugMode = false
+	p.traceIngestFn = nil
 	p.mu.Unlock()
 
 	if done != nil {

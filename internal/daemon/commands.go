@@ -183,6 +183,25 @@ func (d *Daemon) cmdRun(name, profile string, extraArgs []string, debug bool) Re
 	}
 
 	pid, runID := d.registerRun(name, proc, 0)
+
+	if debug && d.ingestor != nil {
+		proc.SetTraceIngestFn(func(line process.LogLine) {
+			d.mu.Lock()
+			rid := d.runIDs[name]
+			d.mu.Unlock()
+			if rid == "" {
+				return
+			}
+			entry := processLineToProtoEntry(line)
+			d.ingestor.Ingest(store.Input{
+				RunID:       rid,
+				ProcessName: name,
+				ProcessPID:  proc.GetPID(),
+				Entry:       entry,
+				ReceivedAt:  time.Now(),
+			})
+		})
+	}
 	if err := d.beginRunStore(name, runID, proc); err != nil {
 		_ = proc.Stop()
 		d.unregisterRun(name, pid)

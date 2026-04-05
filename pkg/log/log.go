@@ -60,8 +60,15 @@ type Logger struct {
 	component string
 }
 
-// NewLogger creates a logger with an auto-detected component name from the caller's package path.
-func NewLogger() *Logger {
+// NewLogger creates a logger. Without arguments it auto-detects the component
+// name from the caller's package path. Pass an explicit name to override:
+//
+//	log.NewLogger()          // auto-detect from package
+//	log.NewLogger("http")   // explicit component name
+func NewLogger(component ...string) *Logger {
+	if len(component) > 0 {
+		return &Logger{component: component[0]}
+	}
 	return &Logger{component: callerPackage(2)}
 }
 

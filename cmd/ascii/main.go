@@ -29,6 +29,8 @@ func main() {
 	cmd := os.Args[1]
 
 	switch cmd {
+	case "skills":
+		cmdSkills(os.Args[2:])
 	case "daemon":
 		runDaemon()
 	case "run":
@@ -105,6 +107,7 @@ func printUsage() {
 	fmt.Fprintf(os.Stderr, `ascii — process manager for dev workflows
 
 Usage:
+  ascii skills [topic] [lang] Load a skill (process-manager, logger, profiler, debugger)
   ascii run [--debug] <name> [profile] [-- args...]  Build and start a process
   ascii stop <name>       Stop a running process
   ascii restart <name>    Restart a process

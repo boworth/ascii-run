@@ -61,7 +61,8 @@ func (p *Process) StartDebug() error {
 	return nil
 }
 
-// onTraceEvent translates a Delve trace event into a structured log line.
+// onTraceEvent translates a Delve trace event into a structured log line
+// and forwards it to both the ring buffer and the daemon's ingestion pipeline.
 func (p *Process) onTraceEvent(ev delve.TraceEvent) {
 	fields := make(map[string]string, len(ev.Args)+len(ev.ReturnVals)+2)
 	for _, arg := range ev.Args {
@@ -73,7 +74,7 @@ func (p *Process) onTraceEvent(ev delve.TraceEvent) {
 	fields["goroutine"] = fmt.Sprintf("%d", ev.GoroutineID)
 	fields["hit_count"] = fmt.Sprintf("%d", ev.HitCount)
 
-	p.AppendStructured(LogLine{
+	line := LogLine{
 		Time:       ev.Time,
 		Text:       fmt.Sprintf("trace: %s", ev.FuncName),
 		Level:      "debug",
@@ -81,7 +82,17 @@ func (p *Process) onTraceEvent(ev delve.TraceEvent) {
 		Fields:     fields,
 		SourceFunc: ev.FuncName,
 		Type:       EntryTrace,
-	})
+		Structured: true,
+	}
+
+	p.AppendStructured(line)
+
+	p.mu.Lock()
+	fn := p.traceIngestFn
+	p.mu.Unlock()
+	if fn != nil {
+		fn(line)
+	}
 }
 
 // runDebugEventLoop drives the Delve continue/event loop in a goroutine and

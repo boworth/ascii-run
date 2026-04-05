@@ -1,47 +1,59 @@
 package main
 
 import (
-	"fmt"
-	"strings"
-	"time"
+	"os"
+	"os/signal"
+	"sync"
+	"syscall"
 
 	"github.com/bo/ascii/pkg/log"
+	"testproject/cache"
+	"testproject/db"
+	"testproject/http"
+	"testproject/scheduler"
+	"testproject/worker"
 )
 
 var logger = log.NewLogger()
 
 func main() {
-	logger.Info("test service starting").Send()
+	log.SetMemSampleRate(10)
+	defer log.Close()
 
-	for i := 0; ; i++ {
-		logger.Info("tick").Int("count", i).Str("time", time.Now().Format("15:04:05")).Send()
+	logger.Info("testproject starting").
+		Str("mode", mode()).
+		Bool("stress", isStress()).
+		Send()
 
-		if i%5 == 0 && i > 0 {
-			logger.Warn("periodic check").Int("iteration", i).Send()
-		}
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 
-		if i%10 == 0 && i > 0 {
-			// demo ASCII display block
-			var buf strings.Builder
-			buf.WriteString(strings.Repeat("=", 40) + "\n")
-			buf.WriteString("  STATUS REPORT\n")
-			buf.WriteString(strings.Repeat("=", 40) + "\n")
-			buf.WriteString(fmt.Sprintf("  Ticks:   %d\n", i))
-			buf.WriteString(fmt.Sprintf("  Uptime:  %s\n", time.Duration(i)*time.Second))
-			buf.WriteString(fmt.Sprintf("  Status:  healthy\n"))
-			buf.WriteString(strings.Repeat("=", 40))
-			logger.ASCII(buf.String())
-		}
+	var wg sync.WaitGroup
 
-		if i%7 == 0 && i > 0 {
-			// demo Dump — backend only
-			logger.Dump("state snapshot", map[string]any{
-				"tick":   i,
-				"uptime": time.Duration(i) * time.Second,
-				"status": "ok",
-			})
-		}
+	wg.Add(5)
+	go http.Run(&wg, stop)
+	go db.Run(&wg, stop)
+	go cache.Run(&wg, stop)
+	go worker.Run(&wg, stop)
+	go scheduler.Run(&wg, stop)
 
-		time.Sleep(1 * time.Second)
+	if isStress() {
+		wg.Add(1)
+		go runStress(&wg, stop)
 	}
+
+	<-stop
+	logger.Info("shutdown signal received").Send()
+	wg.Wait()
+}
+
+func mode() string {
+	if isStress() {
+		return "stress"
+	}
+	return "normal"
+}
+
+func isStress() bool {
+	return os.Getenv("STRESS") == "1"
 }

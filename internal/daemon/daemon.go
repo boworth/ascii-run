@@ -20,6 +20,7 @@ import (
 	"github.com/bo/ascii/internal/process"
 	"github.com/bo/ascii/internal/store"
 	pb "github.com/bo/ascii/proto/logpb"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 const (
@@ -367,6 +368,56 @@ func logLineToEvent(line process.LogLine) LogEvent {
 	}
 
 	return event
+}
+
+// processLineToProtoEntry converts a process.LogLine back to a pb.LogEntry
+// for feeding into the ingestion pipeline (used for trace events from Delve).
+func processLineToProtoEntry(line process.LogLine) *pb.LogEntry {
+	level := pb.Level_DEBUG
+	switch line.Level {
+	case "info":
+		level = pb.Level_INFO
+	case "warn":
+		level = pb.Level_WARN
+	case "error":
+		level = pb.Level_ERROR
+	}
+
+	entryType := pb.EntryType_STANDARD
+	switch line.Type {
+	case process.EntryASCII:
+		entryType = pb.EntryType_ASCII
+	case process.EntryDump:
+		entryType = pb.EntryType_DUMP
+	case process.EntryProfile:
+		entryType = pb.EntryType_PROFILE
+	case process.EntryTrace:
+		entryType = pb.EntryType_TRACE
+	}
+
+	var fields []*pb.Field
+	for k, v := range line.Fields {
+		fields = append(fields, &pb.Field{Key: k, Value: v})
+	}
+
+	entry := &pb.LogEntry{
+		Time:      timestamppb.New(line.Time),
+		Level:     level,
+		Type:      entryType,
+		Component: line.Component,
+		Message:   line.Text,
+		Fields:    fields,
+	}
+
+	if line.SourceFunc != "" || line.SourceFile != "" {
+		entry.Source = &pb.SourceLocation{
+			File: line.SourceFile,
+			Line: int32(line.SourceLine),
+			Func: line.SourceFunc,
+		}
+	}
+
+	return entry
 }
 
 func gitContextForPath(path string) (commit, branch string, dirty bool) {

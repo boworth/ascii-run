@@ -14,6 +14,7 @@ import (
 	"github.com/bo/ascii/internal/config"
 	"github.com/bo/ascii/internal/constants"
 	"github.com/bo/ascii/internal/daemon"
+	"github.com/bo/ascii/internal/skills"
 	"github.com/bo/ascii/internal/mcp"
 	"github.com/bo/ascii/internal/process"
 	querysvc "github.com/bo/ascii/internal/query"
@@ -72,6 +73,22 @@ func (s *argScanner) nextInt(flag string) int {
 		exitWithCmdError(s.cmd, s.process, fmt.Sprintf("invalid integer for %s: %v", flag, err))
 	}
 	return n
+}
+
+func cmdSkills(args []string) {
+	var topic, lang string
+	if len(args) > 0 {
+		topic = args[0]
+	}
+	if len(args) > 1 {
+		lang = args[1]
+	}
+	doc, err := skills.Lookup(topic, lang)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Print(doc)
 }
 
 func cmdRun(name, profile string, extraArgs []string, debug bool) {
