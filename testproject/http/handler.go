@@ -3,7 +3,6 @@ package http
 import (
 	"fmt"
 	"math/rand"
-	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -20,7 +19,7 @@ var (
 	methods = []string{"GET", "GET", "GET", "POST", "GET", "GET"}
 )
 
-func Run(wg *sync.WaitGroup, stop chan os.Signal) {
+func Run(wg *sync.WaitGroup, stop chan struct{}) {
 	defer wg.Done()
 	for {
 		delay := time.Duration(100+rand.Intn(400)) * time.Millisecond

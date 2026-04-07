@@ -70,8 +70,6 @@ func main() {
 	case "attach":
 		requireArg(2, "process name")
 		cmdAttach(os.Args[2])
-	case "mcp":
-		cmdMCP()
 	case "trace":
 		if len(os.Args) < 3 {
 			fmt.Fprintf(os.Stderr, "usage: ascii trace <set|list|clear> <process> [func|id]\n")
@@ -116,7 +114,6 @@ Usage:
   ascii logs <name>       Query logs (JSON)
   ascii profile <name>    Query profile stats/diff (JSON)
   ascii attach <name>     Open TUI to watch a running process
-  ascii mcp               Start MCP stdio server (DB/query layer only)
   ascii add <path>        Add a project to ascii.yaml
   ascii list              List configured processes
   ascii kill-ghost <name> Kill a ghost process from a prior run

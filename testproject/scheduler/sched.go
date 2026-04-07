@@ -3,7 +3,6 @@ package scheduler
 import (
 	"fmt"
 	"math/rand"
-	"os"
 	"sync"
 	"time"
 
@@ -14,7 +13,7 @@ var logger = log.NewLogger()
 
 var tasks = []string{"daily_recon", "hourly_snapshot", "risk_sweep", "stale_cleanup", "report_push"}
 
-func Run(wg *sync.WaitGroup, stop chan os.Signal) {
+func Run(wg *sync.WaitGroup, stop chan struct{}) {
 	defer wg.Done()
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()

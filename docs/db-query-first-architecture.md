@@ -4,9 +4,9 @@ This project is now explicitly DB-first for agent tooling.
 
 ## Hard rules
 
-1. MCP tools read only through the internal query service (`internal/query`).
-2. MCP tools do not read the ring buffer.
-3. MCP handlers do not execute ad-hoc SQL directly.
+1. Agent CLI reads only through the internal query service (`internal/query`).
+2. CLI commands do not read the ring buffer.
+3. CLI handlers do not execute ad-hoc SQL directly.
 4. DuckDB is embedded/local (`~/.ascii/agent_store.duckdb`), daemon-owned, single-writer.
 
 ## Data flow
@@ -48,4 +48,4 @@ Dedup key: `message + "|" + source_file`.
 
 ## Next gate
 
-Only after this layer is stable do we proceed to MCP implementation.
+Only after this layer is stable do we proceed to CLI query implementation.

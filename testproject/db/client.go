@@ -3,7 +3,6 @@ package db
 import (
 	"errors"
 	"math/rand"
-	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -23,7 +22,7 @@ var queries = []string{
 	"DELETE FROM stale_quotes WHERE ts < ?",
 }
 
-func Run(wg *sync.WaitGroup, stop chan os.Signal) {
+func Run(wg *sync.WaitGroup, stop chan struct{}) {
 	defer wg.Done()
 	for {
 		delay := time.Duration(200+rand.Intn(800)) * time.Millisecond

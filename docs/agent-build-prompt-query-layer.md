@@ -1,6 +1,6 @@
 # Build prompt: Query & CLI layer
 
-You are building the agent-facing query layer for ascii, a process manager and logging harness. The DB pipeline (ingestion, DuckDB storage, dedup aggregation) is already built and tested. Your job is to build the complete query service, CLI commands, and MCP server on top of it.
+You are building the agent-facing query layer for ascii, a process manager and logging harness. The DB pipeline (ingestion, DuckDB storage, dedup aggregation) is already built and tested. Your job is to build the complete query service and CLI commands on top of it.
 
 ## Context you must read first
 
@@ -17,7 +17,6 @@ Read these files to understand the current state before planning anything:
 - `internal/store/duckdb_sink.go` — schema, migrations, `BeginRun` lifecycle (you'll modify this)
 - `internal/query/service.go` — current query service interface (you'll replace this)
 - `internal/query/duckdb_service.go` — current SQL implementations (you'll rewrite this)
-- `internal/mcp/server.go` — current MCP server (you'll update this)
 - `cmd/ascii/main.go` — CLI entry point (you'll add commands here)
 - `internal/daemon/daemon.go` — where processes are launched, where git context needs to be captured
 - `pkg/log/profile.go` — how profile data is generated (PROFILE entry type, fields structure)
@@ -75,9 +74,9 @@ Replace the current 6 narrow query methods with a consolidated interface matchin
 
 **Tests:** Full contract tests for every method. Edge cases: empty results, nonexistent process, nonexistent dedup key, multi-run diff with no overlap, diff with identical runs.
 
-### Layer 3: CLI + MCP
+### Layer 3: CLI
 
-Wire the query service to the CLI and MCP server.
+Wire the query service to the CLI.
 
 **CLI commands to add in `cmd/ascii/main.go`:**
 - `ascii logs <name> [flags]` — calls `LogsAggregated` by default, or `LogsInspect`/`LogsAround`/`DiffRuns`/`DiffWindows` depending on flags
@@ -104,14 +103,8 @@ Wire the query service to the CLI and MCP server.
 - Exit code 0 on success, 1 on error
 - No pretty-printing
 
-**MCP server updates in `internal/mcp/server.go`:**
-- Replace the 6 current tools with tools matching the new service interface
-- Tool names: `ascii_logs`, `ascii_logs_inspect`, `ascii_logs_around`, `ascii_diff_runs`, `ascii_diff_windows`, `ascii_profile`, `ascii_profile_diff`, `ascii_status`
-- Each tool calls the corresponding service method
-- Update `toolDefs()` with accurate input schemas
-
 **Connection management:**
-- CLI query commands open a read-only DuckDB connection (like `cmdMCP` does today via `daemon.AgentStorePath()`)
+- CLI query commands open a read-only DuckDB connection via `daemon.AgentStorePath()`
 - This means queries work even when the daemon is running (DuckDB supports concurrent readers)
 
 ## What you are NOT building

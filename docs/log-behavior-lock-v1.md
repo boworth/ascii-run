@@ -31,7 +31,7 @@ When harness is unreachable:
 
 - Raw stdout/stderr from managed process are captured to `~/.ascii/logs/<process>.log`.
 - Raw stdout/stderr are not ingested into DuckDB in v1.
-- MCP/query tools operate only on structured DB data.
+- Query tools operate only on structured DB data.
 
 ## 4) Dedup behavior
 
@@ -51,5 +51,5 @@ When harness is unreachable:
 
 ## 7) Agent data source rule
 
-- MCP tools must read only through `internal/query` service backed by DuckDB.
-- MCP tools must not read ring buffer directly.
+- Agent CLI commands must read only through `internal/query` service backed by DuckDB.
+- Agent CLI commands must not read ring buffer directly.

@@ -30,6 +30,11 @@ type DuckDBSink struct {
 	errors       atomic.Int64
 }
 
+// DB returns the underlying *sql.DB connection. Use to share the connection with query services.
+func (s *DuckDBSink) DB() *sql.DB {
+	return s.db
+}
+
 // SinkStats exposes write-path observability for the embedded store.
 type SinkStats struct {
 	BeginRuns    int64

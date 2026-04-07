@@ -5,7 +5,7 @@ Status: locked for DB-first implementation.
 ## Purpose
 
 Define the normalized event shape written by the daemon worker into the embedded DuckDB store.
-This is the single canonical model used by DB queries and future MCP tools.
+This is the single canonical model used by DB queries and agent tooling.
 
 ## Source inputs
 
@@ -69,4 +69,4 @@ Each ingested structured log event is normalized to:
 - Embedded DB only (DuckDB file local to daemon host).
 - No external DB service/process required.
 - Daemon is the only writer.
-- Future MCP tools read through daemon query layer only.
+- Agent queries read through daemon query layer only.

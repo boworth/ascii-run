@@ -5,7 +5,7 @@ This document captures the high-impact decisions for how structured logs are tra
 ## Why this stage matters
 
 The ingestion worker is the semantic boundary between raw log events and query-ready intelligence.
-Mistakes here create noisy/expensive MCP responses later, so we lock normalization + dedup rules early.
+Mistakes here create noisy/expensive agent responses later, so we lock normalization + dedup rules early.
 
 ## Pipeline shape (v1)
 

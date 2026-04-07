@@ -18,6 +18,7 @@ import (
 	"github.com/bo/ascii/internal/constants"
 	asciigrpc "github.com/bo/ascii/internal/grpc"
 	"github.com/bo/ascii/internal/process"
+	querysvc "github.com/bo/ascii/internal/query"
 	"github.com/bo/ascii/internal/store"
 	pb "github.com/bo/ascii/proto/logpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -68,6 +69,7 @@ type Daemon struct {
 	grpcServer *asciigrpc.Server
 	ingestor   *store.Worker
 	dbSink     *store.DuckDBSink
+	querySvc   *querysvc.DuckDBService
 
 	routeReceived atomic.Int64
 	routeRouted   atomic.Int64
@@ -219,6 +221,11 @@ func (d *Daemon) Run() error {
 		return err
 	}
 
+	// Share the existing DuckDB connection with the query service.
+	if d.dbSink != nil && d.dbSink.DB() != nil {
+		d.querySvc = querysvc.NewDuckDBServiceFromDB(d.dbSink.DB())
+	}
+
 	d.grpcServer = asciigrpc.New(d)
 	if err := d.grpcServer.Listen(); err != nil {
 		return fmt.Errorf("grpc server: %w", err)
@@ -285,6 +292,10 @@ func (d *Daemon) Shutdown() {
 
 		if d.ingestor != nil {
 			d.ingestor.Stop()
+		}
+		if d.querySvc != nil {
+			// Don't close — shared connection with dbSink.
+			d.querySvc = nil
 		}
 		if d.dbSink != nil {
 			_ = d.dbSink.Close()

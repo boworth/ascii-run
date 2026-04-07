@@ -15,9 +15,7 @@ import (
 	"github.com/bo/ascii/internal/constants"
 	"github.com/bo/ascii/internal/daemon"
 	"github.com/bo/ascii/internal/skills"
-	"github.com/bo/ascii/internal/mcp"
 	"github.com/bo/ascii/internal/process"
-	querysvc "github.com/bo/ascii/internal/query"
 )
 
 // argScanner is a lightweight positional argument consumer for manual CLI flag parsing.
@@ -150,158 +148,85 @@ func cmdMetrics() {
 }
 
 func cmdLogs(name string, rawArgs []string) {
-	svc, err := querysvc.NewDuckDBService(daemon.AgentStorePath())
-	if err != nil {
-		exitWithCmdError("logs", name, err.Error())
+	if !daemon.IsRunning() {
+		exitWithCmdError("logs", name, "daemon is not running")
 	}
-	defer svc.Close()
 
-	var (
-		levels     []string
-		components []string
-		sourceFunc string
-		search     string
-		since      time.Time
-		limit      int
-		inspectKey string
-		aroundKey  string
-		diff       bool
-		diffRun    string
-		diffWindow time.Duration
-	)
+	var req daemon.Request
+	req.Cmd = daemon.CmdLogs
+	req.Name = name
 
 	scanner := newArgScanner(rawArgs, "logs", name)
 	for !scanner.done() {
 		switch flag := scanner.next(); flag {
 		case "--level":
-			levels = splitCSV(scanner.nextValue(flag))
+			req.Levels = splitCSV(scanner.nextValue(flag))
 		case "--component":
-			components = splitCSV(scanner.nextValue(flag))
+			req.Components = splitCSV(scanner.nextValue(flag))
 		case "--func":
-			sourceFunc = scanner.nextValue(flag)
+			req.SourceFunc = scanner.nextValue(flag)
 		case "--search":
-			search = scanner.nextValue(flag)
+			req.Search = scanner.nextValue(flag)
 		case "--last":
-			since = time.Now().Add(-scanner.nextDuration(flag))
+			req.LastDur = scanner.nextValue(flag)
 		case "--limit":
-			limit = scanner.nextInt(flag)
+			req.Limit = scanner.nextInt(flag)
 		case "--inspect":
-			inspectKey = scanner.nextValue(flag)
+			req.InspectKey = scanner.nextValue(flag)
 		case "--around":
-			aroundKey = scanner.nextValue(flag)
+			req.AroundKey = scanner.nextValue(flag)
 		case "--diff":
-			diff = true
+			req.Diff = true
 		case "--diff-run":
-			diffRun = scanner.nextValue(flag)
+			req.DiffRun = scanner.nextValue(flag)
 		case "--diff-window":
-			diffWindow = scanner.nextDuration(flag)
+			req.DiffWindow = scanner.nextValue(flag)
 		default:
 			exitWithCmdError("logs", name, fmt.Sprintf("unknown flag %s", flag))
 		}
 	}
 
-	switch {
-	case inspectKey != "":
-		res, err := svc.LogsInspect(querysvc.LogsInspectRequest{ProcessName: name, DedupKey: inspectKey, Limit: limit})
-		if err != nil {
-			exitWithCmdError("logs", name, err.Error())
-		}
-		printJSON(res)
-
-	case aroundKey != "":
-		res, err := svc.LogsAround(querysvc.LogsAroundRequest{ProcessName: name, DedupKey: aroundKey})
-		if err != nil {
-			exitWithCmdError("logs", name, err.Error())
-		}
-		printJSON(res)
-
-	case diffWindow > 0:
-		if len(components) == 0 {
-			exitWithCmdError("logs", name, "--diff-window requires --component")
-		}
-		res, err := svc.DiffWindows(querysvc.DiffWindowsRequest{ProcessName: name, Component: components[0], Window: diffWindow})
-		if err != nil {
-			exitWithCmdError("logs", name, err.Error())
-		}
-		printJSON(res)
-
-	case diff:
-		if len(components) == 0 {
-			exitWithCmdError("logs", name, "--diff requires --component")
-		}
-		res, err := svc.DiffRuns(querysvc.DiffRunsRequest{ProcessName: name, Component: components[0], BaselineRunID: diffRun})
-		if err != nil {
-			exitWithCmdError("logs", name, err.Error())
-		}
-		printJSON(res)
-
-	default:
-		res, err := svc.LogsAggregated(querysvc.LogsAggregatedRequest{
-			ProcessName: name,
-			Levels:      levels,
-			Components:  components,
-			SourceFunc:  sourceFunc,
-			Search:      search,
-			Since:       since,
-			Limit:       limit,
-		})
-		if err != nil {
-			exitWithCmdError("logs", name, err.Error())
-		}
-		printJSON(res)
+	resp := sendCmd(req)
+	if !resp.OK {
+		exitWithCmdError("logs", name, resp.Error)
 	}
+	printJSON(resp.Data)
 }
 
 func cmdProfile(name string, rawArgs []string) {
-	svc, err := querysvc.NewDuckDBService(daemon.AgentStorePath())
-	if err != nil {
-		exitWithCmdError("profile", name, err.Error())
+	if !daemon.IsRunning() {
+		exitWithCmdError("profile", name, "daemon is not running")
 	}
-	defer svc.Close()
 
-	var (
-		sourceFunc string
-		sortBy     string
-		since      time.Time
-		limit      int
-		diff       bool
-		diffRun    string
-	)
+	var req daemon.Request
+	req.Cmd = daemon.CmdProfile
+	req.Name = name
 
 	scanner := newArgScanner(rawArgs, "profile", name)
 	for !scanner.done() {
 		switch flag := scanner.next(); flag {
 		case "--func":
-			sourceFunc = scanner.nextValue(flag)
+			req.SourceFunc = scanner.nextValue(flag)
 		case "--sort":
-			sortBy = scanner.nextValue(flag)
+			req.SortBy = scanner.nextValue(flag)
 		case "--last":
-			since = time.Now().Add(-scanner.nextDuration(flag))
+			req.LastDur = scanner.nextValue(flag)
 		case "--limit":
-			limit = scanner.nextInt(flag)
+			req.Limit = scanner.nextInt(flag)
 		case "--diff":
-			diff = true
+			req.Diff = true
 		case "--diff-run":
-			diffRun = scanner.nextValue(flag)
+			req.DiffRun = scanner.nextValue(flag)
 		default:
 			exitWithCmdError("profile", name, fmt.Sprintf("unknown flag %s", flag))
 		}
 	}
 
-	if diff {
-		res, err := svc.ProfileDiff(querysvc.ProfileDiffRequest{ProcessName: name, SourceFunc: sourceFunc, BaselineRunID: diffRun, Limit: limit})
-		if err != nil {
-			exitWithCmdError("profile", name, err.Error())
-		}
-		printJSON(res)
-		return
+	resp := sendCmd(req)
+	if !resp.OK {
+		exitWithCmdError("profile", name, resp.Error)
 	}
-
-	res, err := svc.ProfileStats(querysvc.ProfileStatsRequest{ProcessName: name, SourceFunc: sourceFunc, SortBy: sortBy, Since: since, Limit: limit})
-	if err != nil {
-		exitWithCmdError("profile", name, err.Error())
-	}
-	printJSON(res)
+	printJSON(resp.Data)
 }
 
 func cmdTraceSet(name, funcName string) {
@@ -347,20 +272,6 @@ func cmdTraceClear(name, id string) {
 	}
 }
 
-func cmdMCP() {
-	svc, err := querysvc.NewDuckDBService(daemon.AgentStorePath())
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "error opening embedded store: %v\n", err)
-		os.Exit(1)
-	}
-	defer svc.Close()
-
-	server := mcp.NewServer(svc, os.Stdin, os.Stdout)
-	if err := server.Run(); err != nil {
-		fmt.Fprintf(os.Stderr, "mcp server error: %v\n", err)
-		os.Exit(1)
-	}
-}
 
 func cmdKillGhost(name string) {
 	cwd, _ := os.Getwd()

@@ -9,7 +9,7 @@ This document is the final store-design checkpoint for step 21.
 - Embedded DuckDB file only (`~/.ascii/agent_store.duckdb`)
 - Single writer: daemon ingestion worker
 - Single retained run in v1 (clear on new run)
-- MCP reads only through query service (no direct SQL in tool handlers)
+- Agent queries read only through query service (no direct SQL in tool handlers)
 
 ## Logical model
 

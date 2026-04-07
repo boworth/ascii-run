@@ -5,7 +5,7 @@
 ## DB-first contract lock (2026-04-03)
 
 **DECIDED (hard rule):**
-- Agent-facing queries (CLI `--json`, MCP if added) must read **only** from the formatted DuckDB-backed query layer.
+- Agent-facing queries (CLI `--json`) must read **only** from the formatted DuckDB-backed query layer.
 - Agent queries must **not** read from the in-memory ring buffer directly.
 - Agent queries must **not** query DuckDB directly from CLI handlers; they call a single internal query service interface.
 - Ring buffer remains a TUI/attach UX buffer, not an agent data source.
@@ -30,13 +30,13 @@ What the developer imports and calls in their code.
 - Captures per call: wall time (clock_gettime), heap alloc delta (ReadMemStats before/after).
 - Shipped over existing gRPC as DUMP-type entries (backend only, never hits TUI).
 - Daemon aggregates per function name over a rolling window: p50, p99, max, min, avg, call count, allocs.
-- MCP queries this data — "which functions are slowest", "p99 on X", "what's allocating".
+- Agent queries this data — "which functions are slowest", "p99 on X", "what's allocating".
 - No benchmarking (re-execution). This is real production measurement of real calls.
 - Overhead budget: ~20-50ns per decorated call (two clock reads + memstats snapshot).
 
 **Design constraints:**
 - Decorator is opt-in per call site. No automatic instrumentation.
-- Results are purely for MCP/agent consumption. Never rendered in TUI.
+- Results are purely for agent consumption. Never rendered in TUI.
 - Rolling window size TBD — needs to be long enough for meaningful percentiles but bounded in memory.
 
 **OPEN:**
@@ -59,7 +59,7 @@ What the developer imports and calls in their code.
 **OPEN:**
 - Per-language debugger adapters (debugpy for Python, V8 inspector for TS)
 - Whether to support conditional tracepoints
-- MCP tool design for trace queries
+- Agent CLI for trace queries
 
 ### 2. Transport
 How log entries get from the user's process to the harness.
@@ -80,7 +80,7 @@ Where logs live and how they're queryable.
 - The raw log stream from the process is consumed by a **worker/processor**.
 - The worker forks the stream into two separate outputs:
   1. **Frontend buffer** — in-memory ring buffer for the TUI. Max 1500 rows per process.
-     Human-readable format, optimized for display. **Not a source for MCP queries.**
+     Human-readable format, optimized for display. **Not a source for agent queries.**
   2. **Agent store** — a curated, deduplicated, structured DB optimized for agent queries.
      This is a processed/interpreted version of the logs, not a raw dump.
 - The worker handles: dedup, keyword extraction, source context attachment, grouping,
@@ -164,8 +164,7 @@ The human-facing live view.
 **DECIDED:**
 - CLI is the primary agent interface. Every query command supports `--json` for structured output.
 - Agents (Claude Code) call `ascii` via Bash tool — composable, programmatic, no custom protocol.
-- MCP is optional and secondary — if built, each MCP tool calls the same CLI/Go functions underneath.
-- This approach gives flexibility: CLI works for humans, agents, scripts, and future MCP without duplication.
+- This approach gives flexibility: CLI works for humans, agents, and scripts without duplication.
 - DB-first contract still holds — CLI query commands read from DuckDB via the query service, not ring buffers.
 
 **Query modes:**

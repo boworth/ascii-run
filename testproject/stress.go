@@ -2,7 +2,6 @@ package main
 
 import (
 	"math/rand"
-	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -10,7 +9,7 @@ import (
 	"github.com/bo/ascii/pkg/log"
 )
 
-func runStress(wg *sync.WaitGroup, stop chan os.Signal) {
+func runStress(wg *sync.WaitGroup, stop chan struct{}) {
 	defer wg.Done()
 
 	sl := log.NewLogger("stress")

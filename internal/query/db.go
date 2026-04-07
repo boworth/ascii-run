@@ -52,6 +52,11 @@ func NewDuckDBService(dbPath string) (*DuckDBService, error) {
 	return &DuckDBService{db: db}, nil
 }
 
+// NewDuckDBServiceFromDB creates a query service sharing an existing *sql.DB connection.
+func NewDuckDBServiceFromDB(db *sql.DB) *DuckDBService {
+	return &DuckDBService{db: db}
+}
+
 func (s *DuckDBService) Close() error { return s.db.Close() }
 
 func (s *DuckDBService) runContext(runID string) (RunContext, error) {

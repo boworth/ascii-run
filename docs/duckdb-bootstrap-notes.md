@@ -25,7 +25,7 @@ while keeping migrations minimal and aligned with the currently locked canonical
 - Local file DB at `~/.ascii/agent_store.duckdb`
 - No external server/service
 - Daemon is single writer
-- Future MCP reads through query layer only
+- Agent queries read through query layer only
 
 ## Next schema-thinking checkpoints before heavy migrations
 

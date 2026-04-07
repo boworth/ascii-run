@@ -1,7 +1,7 @@
 # Query Layer v1 — Locked Deltas & Acceptance Criteria
 
 Date: 2026-04-04
-Scope: Phase 4 implementation (query service + CLI + MCP), following `docs/query-response-types-v1.md`.
+Scope: Phase 4 implementation (query service + CLI), following `docs/query-response-types-v1.md`.
 
 ## Source of truth (locked)
 
@@ -49,16 +49,16 @@ When conflicts exist, this lock file resolves them for implementation.
 7. **Path semantics**
    - Response `source_file` paths must be absolute in output.
 
-8. **MCP tool surface**
-   - Replace old MCP tools with:
-     - `ascii_logs`
-     - `ascii_logs_inspect`
-     - `ascii_logs_around`
-     - `ascii_diff_runs`
-     - `ascii_diff_windows`
-     - `ascii_profile`
-     - `ascii_profile_diff`
-     - `ascii_status`
+8. **CLI tool surface**
+   - Agent-facing CLI tools:
+     - `ascii logs`
+     - `ascii logs --inspect <dedup_key>`
+     - `ascii logs --around <dedup_key>`
+     - `ascii logs --diff`
+     - `ascii logs --diff-window <duration>`
+     - `ascii profile`
+     - `ascii profile --diff`
+     - `ascii status`
 
 ---
 
@@ -119,7 +119,7 @@ When conflicts exist, this lock file resolves them for implementation.
 
 ---
 
-## Layer 3 — CLI + MCP
+## Layer 3 — CLI
 
 ### L3.A CLI
 - Add `ascii logs <name>` routing to aggregate/inspect/around/diff-runs/diff-windows modes.
@@ -133,9 +133,8 @@ When conflicts exist, this lock file resolves them for implementation.
 - Exit code: 0 success, 1 error.
 - No pretty-printing for query responses.
 
-### L3.C MCP
-- Tool list and schemas match locked tool names.
-- MCP handlers call query service methods directly.
+### L3.C Agent CLI
+- CLI query commands call query service methods directly.
 
 ---
 

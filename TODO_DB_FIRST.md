@@ -34,14 +34,13 @@ Daemon robustness hardening completed: `docs/daemon-robustness-hardening-v1.md`.
   - [x] Daemon route -> worker -> DuckDB structured E2E test
 - [x] Integration tests: reconnect/offline + DB consistency
   - [x] Logger gRPC offline/reconnect queue drain integration test
-- [x] Query contract tests (pre-MCP)
+- [x] Query contract tests
 - [x] Documentation pass (DB/query-first architecture)
 
 ## Phase 4: Agent-facing CLI (primary interface)
 - [x] `ascii logs <name>` with --level, --component, --search, --last, --func (JSON output)
 - [x] `ascii profile <name>` with --func, --sort (JSON output)
 - [x] JSON output on `ascii status`, `ascii metrics`
-- [x] MCP server wrapping the same query layer
 
 ## Phase 5: hardening + release
 - [ ] Daemon robustness hardening

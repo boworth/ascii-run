@@ -25,11 +25,13 @@ func main() {
 		Bool("stress", isStress()).
 		Send()
 
-	stop := make(chan os.Signal, 1)
-	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+
+	// stop is closed to broadcast shutdown to all goroutines.
+	stop := make(chan struct{})
 
 	var wg sync.WaitGroup
-
 	wg.Add(5)
 	go http.Run(&wg, stop)
 	go db.Run(&wg, stop)
@@ -42,8 +44,9 @@ func main() {
 		go runStress(&wg, stop)
 	}
 
-	<-stop
+	<-sigCh
 	logger.Info("shutdown signal received").Send()
+	close(stop)
 	wg.Wait()
 }
 

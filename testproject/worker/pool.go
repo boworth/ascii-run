@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
-	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -24,7 +23,7 @@ type job struct {
 	payload  float64
 }
 
-func Run(wg *sync.WaitGroup, stop chan os.Signal) {
+func Run(wg *sync.WaitGroup, stop chan struct{}) {
 	defer wg.Done()
 
 	jobs := make(chan job, 20)

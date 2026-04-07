@@ -2,7 +2,6 @@ package cache
 
 import (
 	"math/rand"
-	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -19,7 +18,7 @@ var (
 
 var keys = []string{"user:1001", "user:1002", "order:5001", "position:AAPL", "risk:portfolio", "quote:TSLA"}
 
-func Run(wg *sync.WaitGroup, stop chan os.Signal) {
+func Run(wg *sync.WaitGroup, stop chan struct{}) {
 	defer wg.Done()
 	for {
 		delay := time.Duration(50+rand.Intn(200)) * time.Millisecond

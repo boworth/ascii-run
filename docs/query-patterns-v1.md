@@ -1,4 +1,4 @@
-# Query Patterns v1 (Defined before MCP)
+# Query Patterns v1
 
 Status: locked contract targets for internal query service.
 
@@ -93,7 +93,7 @@ Returns:
 
 ## Response contract principles
 
-- Compact payloads (MCP token efficiency later).
+- Compact payloads for token efficiency.
 - Stable keys and deterministic ordering.
 - No pagination in v1 (bounded limits only).
 - Query layer returns typed structs, not arbitrary SQL maps.

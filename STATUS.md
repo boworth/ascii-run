@@ -61,7 +61,6 @@ A process manager and logging harness for dev workflows, designed for both human
 - Run metadata includes git context capture (commit/branch/dirty) at process startup (best-effort; empty on non-git projects)
 - Query CLI commands implemented: `ascii logs <name>`, `ascii profile <name>`
 - `ascii status` and `ascii metrics` now emit JSON
-- MCP tool surface migrated to v1 query interface
 - Inline profiler (`log.Profile`) with zero-alloc hot path, rolling aggregation
 - Delve trace integration (`ascii run --debug`, `ascii trace set/list/clear`)
 

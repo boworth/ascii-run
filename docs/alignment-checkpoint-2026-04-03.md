@@ -5,7 +5,7 @@ This checkpoint reconciles the execution list with the DB-first plan artifacts i
 ## Objective
 
 Confirm we are aligned before hardening/release tasks:
-- MCP reads only from DB-backed query layer
+- Agent queries read only from DB-backed query layer
 - ingestion/store/query contracts are in place and tested
 - remaining work is focused on hardening and release readiness
 
@@ -35,14 +35,10 @@ Confirm we are aligned before hardening/release tasks:
   - `docs/query-patterns-v1.md`
   - `internal/query/duckdb_service.go`
   - `internal/query/service_contract_test.go`
-- MCP scaffold + read-only DB-backed tools
-  - `internal/mcp/server.go`
-  - `docs/mcp-tools-v1.md`
 
 ## Remaining priority work
 
-1. Optional MCP process-control tools
-2. Daemon robustness hardening
+1. Daemon robustness hardening
 3. CLI debug/read tooling for DB query validation
 4. Packaging/assets hardening
 5. Multi-language smoke validation

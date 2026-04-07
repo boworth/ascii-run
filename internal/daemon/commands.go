@@ -9,6 +9,7 @@ import (
 	"github.com/bo/ascii/internal/config"
 	"github.com/bo/ascii/internal/constants"
 	"github.com/bo/ascii/internal/process"
+	querysvc "github.com/bo/ascii/internal/query"
 	"github.com/bo/ascii/internal/store"
 )
 
@@ -43,6 +44,10 @@ func (d *Daemon) handleRequest(req Request) Response {
 			tracepointID = req.Args[0]
 		}
 		return d.cmdTraceClear(req.Name, tracepointID)
+	case CmdLogs:
+		return d.cmdLogsQuery(req)
+	case CmdProfile:
+		return d.cmdProfileQuery(req)
 	default:
 		return Response{OK: false, Error: fmt.Sprintf("unknown command: %s", req.Cmd)}
 	}
@@ -437,4 +442,119 @@ func (d *Daemon) cmdTraceClear(name, tracepointID string) Response {
 		return Response{OK: false, Error: err.Error()}
 	}
 	return Response{OK: true}
+}
+
+func parseLastDur(s string) time.Time {
+	if s == "" {
+		return time.Time{}
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil {
+		return time.Time{}
+	}
+	return time.Now().Add(-d)
+}
+
+func (d *Daemon) cmdLogsQuery(req Request) Response {
+	if d.querySvc == nil {
+		return Response{OK: false, Error: "query service not available"}
+	}
+
+	since := parseLastDur(req.LastDur)
+
+	switch {
+	case req.InspectKey != "":
+		res, err := d.querySvc.LogsInspect(querysvc.LogsInspectRequest{
+			ProcessName: req.Name, DedupKey: req.InspectKey, Limit: req.Limit,
+		})
+		if err != nil {
+			return Response{OK: false, Error: err.Error()}
+		}
+		return Response{OK: true, Data: res}
+
+	case req.AroundKey != "":
+		res, err := d.querySvc.LogsAround(querysvc.LogsAroundRequest{
+			ProcessName: req.Name, DedupKey: req.AroundKey,
+		})
+		if err != nil {
+			return Response{OK: false, Error: err.Error()}
+		}
+		return Response{OK: true, Data: res}
+
+	case req.DiffWindow != "":
+		if len(req.Components) == 0 {
+			return Response{OK: false, Error: "--diff-window requires --component"}
+		}
+		dw, err := time.ParseDuration(req.DiffWindow)
+		if err != nil {
+			return Response{OK: false, Error: fmt.Sprintf("invalid diff-window duration: %v", err)}
+		}
+		res, err := d.querySvc.DiffWindows(querysvc.DiffWindowsRequest{
+			ProcessName: req.Name, Component: req.Components[0], Window: dw,
+		})
+		if err != nil {
+			return Response{OK: false, Error: err.Error()}
+		}
+		return Response{OK: true, Data: res}
+
+	case req.Diff:
+		if len(req.Components) == 0 {
+			return Response{OK: false, Error: "--diff requires --component"}
+		}
+		res, err := d.querySvc.DiffRuns(querysvc.DiffRunsRequest{
+			ProcessName: req.Name, Component: req.Components[0], BaselineRunID: req.DiffRun,
+		})
+		if err != nil {
+			return Response{OK: false, Error: err.Error()}
+		}
+		return Response{OK: true, Data: res}
+
+	default:
+		res, err := d.querySvc.LogsAggregated(querysvc.LogsAggregatedRequest{
+			ProcessName: req.Name,
+			Levels:      req.Levels,
+			Components:  req.Components,
+			SourceFunc:  req.SourceFunc,
+			Search:      req.Search,
+			Since:       since,
+			Limit:       req.Limit,
+		})
+		if err != nil {
+			return Response{OK: false, Error: err.Error()}
+		}
+		return Response{OK: true, Data: res}
+	}
+}
+
+func (d *Daemon) cmdProfileQuery(req Request) Response {
+	if d.querySvc == nil {
+		return Response{OK: false, Error: "query service not available"}
+	}
+
+	since := parseLastDur(req.LastDur)
+
+	if req.Diff {
+		res, err := d.querySvc.ProfileDiff(querysvc.ProfileDiffRequest{
+			ProcessName:   req.Name,
+			SourceFunc:    req.SourceFunc,
+			BaselineRunID: req.DiffRun,
+			Limit:         req.Limit,
+		})
+		if err != nil {
+			return Response{OK: false, Error: err.Error()}
+		}
+		return Response{OK: true, Data: res}
+	}
+
+	res, err := d.querySvc.ProfileStats(querysvc.ProfileStatsRequest{
+			ProcessName: req.Name,
+			SourceFunc:  req.SourceFunc,
+			SortBy:      req.SortBy,
+			Since:       since,
+			Limit:       req.Limit,
+	})
+	if err != nil {
+		return Response{OK: false, Error: err.Error()}
+	}
+	return Response{OK: true, Data: res}
 }
